@@ -1,0 +1,56 @@
+# Ruby ESP32-S3 Voice Assistant — PlatformIO
+
+This project is a PlatformIO conversion of the uploaded Arduino sketch for an ESP32-S3 voice assistant using an INMP441 microphone, MAX98357A I2S speaker amplifier, push-to-talk button, onboard WS2812 RGB LED, optional SSD1306 OLED, and servo output.
+
+## Hardware profile
+
+The default environment targets an ESP32-S3 board with **OPI PSRAM**, because the firmware allocates the recording buffer and streamed TTS buffer with `ps_malloc()`. The default registry board profile is `freenove_esp32_s3_wroom`, which describes an 8 MB flash / 8 MB PSRAM ESP32-S3 WROOM configuration. If the physical board is a different ESP32-S3 PSRAM module, select or add the matching PlatformIO board definition before flashing.
+
+| Function | GPIO | Notes |
+|---|---:|---|
+| INMP441 WS / LRCLK | 4 | I2S microphone, I2S0 |
+| INMP441 SCK / BCLK | 5 | I2S microphone, I2S0 |
+| INMP441 SD | 6 | I2S microphone, I2S0 |
+| MAX98357A BCLK | 15 | I2S speaker, I2S1 |
+| MAX98357A LRC | 16 | I2S speaker, I2S1 |
+| MAX98357A DIN | 17 | I2S speaker, I2S1 |
+| Push-to-talk button | 9 | Button connects GPIO9 to GND; internal pull-up enabled |
+| OLED SDA / SCL | 8 / 18 | I2C address `0x3C` |
+| Onboard RGB LED | 48 | One WS2812 pixel |
+| Default servo pin | 11 | Servo component fallback pin |
+
+## Credentials
+
+Copy `include/secrets.h.example` to `include/secrets.h` and set the Wi-Fi, Sarvam, and Groq credentials. `include/secrets.h` is ignored by Git. The distributed project contains only empty placeholders and does not include the credentials from the uploaded source.
+
+## Build and upload
+
+Install PlatformIO, configure `include/secrets.h`, connect the board, and run:
+
+```bash
+pio run
+pio run -t upload
+pio device monitor
+```
+
+The successful validation build used:
+
+```bash
+pio run -e esp32-s3-psram
+```
+
+The resulting firmware compiled successfully with approximately 30% of the available application flash and 16% of internal SRAM used. These figures are compile-time image statistics; they do not replace runtime validation on the actual board and peripherals.
+
+## Refactoring changes
+
+The Arduino `.ino` entrypoint is now `src/main.cpp`, and every uploaded component is a normal PlatformIO translation unit under `src/`. `platformio.ini` declares the ESP32-S3 platform, Arduino framework, and all external libraries explicitly, so dependencies are reproducible rather than dependent on the Arduino IDE Library Manager.
+
+The copied credential header was replaced by an empty local placeholder and a safe example template. The build also received the explicit `playWav()` forward declaration required when an Arduino sketch is compiled as standard C++, rather than relying on Arduino IDE auto-generated prototypes.
+
+The GPIO PWM and tone implementation now uses the legacy ESP32 LEDC channel API exposed by the selected Arduino-ESP32 framework. A small per-pin channel table prevents PWM and tone operations from incorrectly passing a GPIO number where the framework expects a channel number.
+
+The original component separation is preserved: hardware registration, GPIO dispatch, RGB state, servo control, OLED control, blink scheduling, color sequencing, and motor math remain isolated in their respective modules. The two FreeRTOS visual-effect tasks remain pinned to Core 0, while the voice/network loop stays in the main Arduino task.
+
+## Important runtime checks
+
+Before flashing, verify that the physical board really has PSRAM and that the selected board definition matches its flash/PSRAM wiring. Verify the listed GPIO assignments against the assembled hardware, especially GPIO 9, GPIO 48, and the I2S pins. The firmware still uses the legacy `driver/i2s.h` API and should therefore be tested on the selected Arduino-ESP32 version with the actual microphone and amplifier connected.
