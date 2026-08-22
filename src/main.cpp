@@ -68,6 +68,7 @@ public:
   bool hasOddByte = false;
   uint8_t oddByte = 0;
   size_t pcmBytesQueued = 0;
+  int16_t lastSample = 0;   // most recent real PCM sample, for the tail fade-out
   uint32_t dataChunkSize = 0;      // declared size of the WAV "data" chunk, 0 = unknown/streaming
   size_t pcmBytesConsumed = 0;     // raw input bytes fed toward that declared size so far
   int16_t stereoChunk[IO_CHUNK * 2];
@@ -208,6 +209,7 @@ public:
       pos = 1;
       hasOddByte = false;
       pcmBytesQueued += 2;
+      lastSample = sample;
     }
     while (!aborted && pos + 1 < len) {
       int16_t sample;
@@ -217,6 +219,7 @@ public:
       count++;
       pos += 2;
       pcmBytesQueued += 2;
+      lastSample = sample;
       if (count == IO_CHUNK) {
         flushChunk(count);
         count = 0;
@@ -227,6 +230,23 @@ public:
       hasOddByte = true;
       oddByte = data[pos];
     }
+  }
+
+  // Ramps the very last real sample down to zero over a short window instead
+  // of jumping straight to the tail silence. Without this, the tail-silence
+  // chunks make an abrupt DC step from whatever the last spoken sample's
+  // amplitude happened to be down to 0 — audible as a small click/jitter
+  // right at the end of playback, independent of any ring/DMA timing issue.
+  void writeFadeOut() {
+    if (aborted) return;
+    static constexpr int FADE_SAMPLES = 64;   // ~4ms at 16kHz; short enough to be inaudible as a ramp
+    for (int i = 0; i < FADE_SAMPLES; i++) {
+      int16_t s = (int16_t)(((int32_t)lastSample * (FADE_SAMPLES - 1 - i)) / FADE_SAMPLES);
+      stereoChunk[i * 2] = s;
+      stereoChunk[i * 2 + 1] = s;
+    }
+    flushChunk(FADE_SAMPLES);
+    lastSample = 0;
   }
 
   void flushChunk(size_t sampleCount) {
@@ -259,7 +279,7 @@ public:
       }
 
       size_t itemSize = 0;
-      uint8_t* item = (uint8_t*)xRingbufferReceiveUpTo(audioRing, &itemSize, pdMS_TO_TICKS(50), IO_CHUNK * 4);
+      uint8_t* item = (uint8_t*)xRingbufferReceiveUpTo(audioRing, &itemSize, pdMS_TO_TICKS(15), IO_CHUNK * 4);
       if (item) {
         size_t sent = 0;
         while (!aborted && sent < itemSize) {
@@ -281,8 +301,19 @@ public:
         // Ring buffer starved but more data is still coming — push silence
         // instead of letting the DMA repeat the last real buffer. This is
         // what caused the stuttered/repeated-word artifact.
+        //
+        // Uses a short *blocking* timeout (not 0) so the write actually lands
+        // as soon as the DMA has room, instead of possibly no-op'ing (DMA had
+        // no free slot at that exact instant) and leaving the DMA unfed until
+        // the next poll. Combined with the shorter 15ms poll above, this
+        // bounds the worst-case "nothing fresh reaches the DMA" gap to
+        // ~15-30ms, comfortably inside the ~96ms hardware DMA cushion
+        // (12 * 512 bytes @ 64000 B/s) even under Wi-Fi jitter on long
+        // streams — the previous 50ms poll + 0ms write could let that gap
+        // approach/exceed the hardware cushion, causing a real underflow and
+        // a repeated buffer mid-response on longer replies.
         size_t bytesWritten = 0;
-        i2s_write(i2sPort, kSilenceChunk, sizeof(kSilenceChunk), &bytesWritten, 0);
+        i2s_write(i2sPort, kSilenceChunk, sizeof(kSilenceChunk), &bytesWritten, pdMS_TO_TICKS(15));
       }
     }
     consumerFinished = true;
@@ -327,6 +358,9 @@ public:
       uint8_t pad[1] = {0};
       writePcm(pad, 1);
     }
+    // Ramp the last real sample down to zero before the hard silence below —
+    // see writeFadeOut() for why (avoids an end-of-playback click/jitter).
+    if (!aborted) writeFadeOut();
     // Push a short run of true silence through the SAME ring-buffer path
     // used for normal audio chunks (not a separate direct i2s_write from
     // this thread). i2s_write() copies data into fixed-size DMA buffer
@@ -794,6 +828,16 @@ void speakWithSarvamTTS(const String& text) {
   http.begin("https://api.sarvam.ai/text-to-speech/stream");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("api-subscription-key", SARVAM_API_KEY);
+  // Sarvam's streaming TTS can pause for several seconds mid-generation on a
+  // longer paragraph. HTTPClient's default read timeout (~5s,
+  // HTTPCLIENT_DEFAULT_TCP_TIMEOUT) is shorter than that pause can be, so a
+  // normal mid-generation gap trips HTTPC_ERROR_READ_TIMEOUT (-11) and
+  // writeToStream() gives up early, truncating the response — this is a
+  // socket-read timeout, NOT a WavStreamPlayer/aborted issue (aborted stays
+  // false; whatever audio did arrive still plays out and finish() reports
+  // "done", which is why this was easy to miss). Give it real headroom.
+  http.setConnectTimeout(10000);
+  http.setTimeout(20000);
 
   JsonDocument req;
   req["text"] = text;
@@ -811,7 +855,14 @@ void speakWithSarvamTTS(const String& text) {
   if (httpCode == 200) {
     WavStreamPlayer player(I2S_SPK_PORT, TTS_SAMPLE_RATE);
     int written = http.writeToStream(&player);
-    if (written < 0) Serial.printf("TTS stream error: %d\n", written);
+    if (written < 0) {
+      // HTTPClient-level error (e.g. -11 = HTTPC_ERROR_READ_TIMEOUT, a socket
+      // read stall) — distinct from a short/zero return out of
+      // WavStreamPlayer::write(). Whatever audio had already streamed in
+      // will still play out cleanly below; this just flags it as truncated.
+      Serial.printf("TTS stream error: %d (%s) - response likely truncated early\n",
+                    written, http.errorToString(written).c_str());
+    }
     Serial.printf("TTS stream bytes consumed: %d\n", written);
     if (player.aborted) {
       Serial.println("TTS streaming aborted; incomplete or unsupported audio was not completed.");
