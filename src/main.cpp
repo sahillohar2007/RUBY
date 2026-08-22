@@ -77,6 +77,7 @@ public:
   volatile bool producerFinished = false;
   volatile bool consumerFinished = false;
   volatile bool primed = false;
+  unsigned long starvedSinceMs = 0;   // 0 = not currently starved; set on first empty poll
 
   WavStreamPlayer(i2s_port_t port, uint32_t reqRate)
     : i2sPort(port), requestedSampleRate(reqRate), sampleRate(reqRate), configuredSampleRate(reqRate) {
@@ -281,6 +282,7 @@ public:
       size_t itemSize = 0;
       uint8_t* item = (uint8_t*)xRingbufferReceiveUpTo(audioRing, &itemSize, pdMS_TO_TICKS(15), IO_CHUNK * 4);
       if (item) {
+        starvedSinceMs = 0;
         size_t sent = 0;
         while (!aborted && sent < itemSize) {
           size_t bytesWritten = 0;
@@ -298,22 +300,21 @@ public:
       } else if (producerFinished || aborted) {
         break;
       } else {
-        // Ring buffer starved but more data is still coming — push silence
-        // instead of letting the DMA repeat the last real buffer. This is
-        // what caused the stuttered/repeated-word artifact.
-        //
-        // Uses a short *blocking* timeout (not 0) so the write actually lands
-        // as soon as the DMA has room, instead of possibly no-op'ing (DMA had
-        // no free slot at that exact instant) and leaving the DMA unfed until
-        // the next poll. Combined with the shorter 15ms poll above, this
-        // bounds the worst-case "nothing fresh reaches the DMA" gap to
-        // ~15-30ms, comfortably inside the ~96ms hardware DMA cushion
-        // (12 * 512 bytes @ 64000 B/s) even under Wi-Fi jitter on long
-        // streams — the previous 50ms poll + 0ms write could let that gap
-        // approach/exceed the hardware cushion, causing a real underflow and
-        // a repeated buffer mid-response on longer replies.
-        size_t bytesWritten = 0;
-        i2s_write(i2sPort, kSilenceChunk, sizeof(kSilenceChunk), &bytesWritten, pdMS_TO_TICKS(15));
+        // Ring buffer starved but more data is still coming. Don't backfill
+        // with silence on the very first empty poll — a brief gap here is
+        // normal (e.g. HTTP chunked-transfer end-of-body/trailer parsing
+        // overhead near the tail of a reply) and the ~96ms hardware DMA
+        // cushion (12 * 512 bytes @ 64000 B/s) absorbs it on its own without
+        // needing anything injected. Reacting immediately on every single
+        // 15ms miss was itself producing a small audible silence blip right
+        // at the end of replies. Only start injecting silence once the gap
+        // has run long enough to actually risk outrunning that cushion.
+        unsigned long now = millis();
+        if (starvedSinceMs == 0) starvedSinceMs = now;
+        if (now - starvedSinceMs >= 60) {
+          size_t bytesWritten = 0;
+          i2s_write(i2sPort, kSilenceChunk, sizeof(kSilenceChunk), &bytesWritten, pdMS_TO_TICKS(15));
+        }
       }
     }
     consumerFinished = true;
