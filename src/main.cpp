@@ -50,13 +50,16 @@ public:
   uint8_t* buf;
   size_t cap;
   size_t len = 0;
+  bool overflowed = false;   // set true the moment we have to refuse/clamp a write
   BufferStream(uint8_t* b, size_t c) : buf(b), cap(c) {}
   size_t write(uint8_t b) override {
     if (len < cap) { buf[len++] = b; return 1; }
+    overflowed = true;
     return 0;
   }
   size_t write(const uint8_t* data, size_t size) override {
     size_t n = min(size, cap - len);
+    if (n < size) overflowed = true;   // caller tried to write more than we had room for
     memcpy(buf + len, data, n);
     len += n;
     return n;
@@ -464,7 +467,8 @@ String askGroq(const String& userText) {
 // STEP 3: Sarvam TTS — reply text -> WAV bytes -> play on MAX98357A
 // ============================================================================
 
-#define TTS_MAX_BYTES (TTS_SAMPLE_RATE * 2 * 25)   // cap: 25s of 16-bit mono audio (~780KB), PSRAM easily fits this
+#define TTS_MAX_SECONDS 60
+#define TTS_MAX_BYTES (TTS_SAMPLE_RATE * 2 * TTS_MAX_SECONDS)   // cap: 60s of 16-bit mono audio (~1.92MB), well within PSRAM headroom
 
 void playWav(uint8_t* wavData, size_t wavLen);
 
@@ -513,8 +517,17 @@ void speakWithSarvamTTS(const String& text) {
     }
 
     Serial.printf("Received %u bytes of audio.\n", (unsigned)total);
-    if (total > 44) {
+
+    if (memStream.overflowed) {
+      // The response was longer than TTS_MAX_BYTES (%d seconds) and got cut off mid-download.
+      // Playing it would just repeat the old silent-truncation bug, so refuse instead.
+      Serial.printf("TTS response exceeded the %ds buffer cap (TTS_MAX_BYTES) and was cut off "
+                     "mid-download — refusing to play partial audio. "
+                     "Increase TTS_MAX_SECONDS if replies are regularly this long.\n", TTS_MAX_SECONDS);
+    } else if (total > 44) {
       playWav(wavBytes, total);
+    } else {
+      Serial.println("No usable audio data received, skipping playback.");
     }
     free(wavBytes);
   } else {
