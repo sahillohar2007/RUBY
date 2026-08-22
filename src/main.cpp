@@ -37,37 +37,347 @@
 #include <driver/i2s.h>
 #include <ArduinoJson.h>
 #include <Stream.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/ringbuf.h"
 #include "secrets.h"
 #include "hardware_registry.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
 
-// Minimal in-memory Stream so we can use HTTPClient::writeToStream(), which correctly
-// de-chunks HTTP chunked transfer-encoding (Sarvam's /stream endpoint uses it). Reading
-// the raw socket directly captures the chunk-size/CRLF framing bytes mixed into the
-// audio data, which corrupts the WAV — writeToStream() handles that for us.
-class BufferStream : public Stream {
+// WavStreamPlayer receives de-chunked Sarvam WAV bytes, validates the WAV
+// header, and places converted stereo PCM into a FreeRTOS byte ring buffer.
+// A separate task drains that ring buffer into I2S. This keeps network reads
+// and I2S DMA pacing independent, preventing the DMA from replaying a block
+// while the HTTP callback is waiting for the next network packet.
+class WavStreamPlayer : public Stream {
 public:
-  uint8_t* buf;
-  size_t cap;
-  size_t len = 0;
-  bool overflowed = false;   // set true the moment we have to refuse/clamp a write
-  BufferStream(uint8_t* b, size_t c) : buf(b), cap(c) {}
-  size_t write(uint8_t b) override {
-    if (len < cap) { buf[len++] = b; return 1; }
-    overflowed = true;
-    return 0;
+  static constexpr size_t HEADER_BUF_SIZE = 512;
+  static constexpr size_t IO_CHUNK = 128;
+  static constexpr size_t RING_BYTES = 64 * 1024;      // was 32 * 1024 — ~1s more jitter headroom
+  static constexpr size_t PRIME_BYTES = 8 * 1024;      // ~250ms cushion buffered before playback starts
+
+  i2s_port_t i2sPort;
+  uint32_t requestedSampleRate;
+  uint32_t sampleRate;
+  uint32_t configuredSampleRate;
+  uint8_t headerBuf[HEADER_BUF_SIZE];
+  size_t headerLen = 0;
+  bool headerDone = false;
+  volatile bool aborted = false;
+  bool validFormat = false;
+  bool hasOddByte = false;
+  uint8_t oddByte = 0;
+  size_t pcmBytesQueued = 0;
+  uint32_t dataChunkSize = 0;      // declared size of the WAV "data" chunk, 0 = unknown/streaming
+  size_t pcmBytesConsumed = 0;     // raw input bytes fed toward that declared size so far
+  int16_t stereoChunk[IO_CHUNK * 2];
+  RingbufHandle_t audioRing = nullptr;
+  TaskHandle_t audioTask = nullptr;
+  volatile bool producerFinished = false;
+  volatile bool consumerFinished = false;
+  volatile bool primed = false;
+
+  WavStreamPlayer(i2s_port_t port, uint32_t reqRate)
+    : i2sPort(port), requestedSampleRate(reqRate), sampleRate(reqRate), configuredSampleRate(reqRate) {
+    audioRing = xRingbufferCreate(RING_BYTES, RINGBUF_TYPE_BYTEBUF);
+    // Priority lowered 3 -> 2 so this task can't hold core 1 hostage from
+    // the network-reading loop() task for as long during Wi-Fi contention.
+    if (!audioRing || xTaskCreatePinnedToCore(audioTaskThunk, "tts_i2s", 4096, this, 2,
+                                               &audioTask, 1) != pdPASS) {
+      Serial.println("Failed to create TTS audio ring/task.");
+      aborted = true;
+    }
   }
+
+  ~WavStreamPlayer() { stopAudioTask(); }
+
+  size_t write(uint8_t b) override { return write(&b, 1); }
+
   size_t write(const uint8_t* data, size_t size) override {
-    size_t n = min(size, cap - len);
-    if (n < size) overflowed = true;   // caller tried to write more than we had room for
-    memcpy(buf + len, data, n);
-    len += n;
-    return n;
+    if (aborted || size == 0) return aborted ? 0 : size;
+    size_t offset = 0;
+    if (!headerDone) {
+      size_t room = HEADER_BUF_SIZE - headerLen;
+      size_t toCopy = min(room, size);
+      memcpy(headerBuf + headerLen, data, toCopy);
+      headerLen += toCopy;
+      offset = toCopy;
+      size_t dataStart = 0;
+      uint32_t dataSize = 0;
+      bool needsMore = false;
+      if (tryParseWavHeader(headerBuf, headerLen, sampleRate, dataStart, dataSize, validFormat, needsMore)) {
+        headerDone = true;
+        dataChunkSize = dataSize;
+        if (!validFormat) {
+          Serial.println("Unsupported WAV format; expected PCM, 16-bit mono audio.");
+          aborted = true;
+          return 0;
+        }
+        if (sampleRate != configuredSampleRate) {
+          Serial.printf("WAV sample rate is %u, reconfiguring I2S (was %u)...\n", sampleRate, configuredSampleRate);
+          if (i2s_set_sample_rates(i2sPort, sampleRate) != ESP_OK) {
+            Serial.println("Failed to reconfigure I2S sample rate.");
+            aborted = true;
+            return 0;
+          }
+          configuredSampleRate = sampleRate;
+        }
+        Serial.println("WAV header parsed; streaming through audio ring buffer...");
+        feedPcm(headerBuf + dataStart, headerLen - dataStart);
+      } else if (!needsMore || headerLen >= HEADER_BUF_SIZE) {
+        Serial.println("Invalid or oversized WAV header; aborting TTS playback.");
+        aborted = true;
+        return 0;
+      }
+    }
+    if (headerDone && !aborted && offset < size) feedPcm(data + offset, size - offset);
+    return aborted ? 0 : size;
   }
+
   int available() override { return 0; }
   int read() override { return -1; }
   int peek() override { return -1; }
   void flush() override {}
+
+  static bool tryParseWavHeader(uint8_t* buf, size_t len, uint32_t& rateOut,
+                                size_t& dataStartOut, uint32_t& dataSizeOut,
+                                bool& formatOk, bool& needsMore) {
+    formatOk = false;
+    needsMore = true;
+    if (len < 12) return false;
+    if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+      needsMore = false;
+      return false;
+    }
+    size_t offset = 12;
+    bool sawFmt = false;
+    while (offset + 8 <= len) {
+      uint32_t chunkSize = 0;
+      memcpy(&chunkSize, buf + offset + 4, 4);
+      size_t chunkDataStart = offset + 8;
+      if (memcmp(buf + offset, "data", 4) == 0) {
+        if (!sawFmt) { needsMore = false; return false; }
+        dataStartOut = chunkDataStart;
+        dataSizeOut = chunkSize;
+        needsMore = false;
+        return true;
+      }
+      if (chunkSize > HEADER_BUF_SIZE || chunkDataStart > HEADER_BUF_SIZE - chunkSize) {
+        needsMore = false;
+        return false;
+      }
+      if (chunkDataStart + chunkSize > len) return false;
+      if (memcmp(buf + offset, "fmt ", 4) == 0) {
+        if (chunkSize < 16) { needsMore = false; return false; }
+        uint16_t audioFormat = 0, channels = 0, bitsPerSample = 0;
+        memcpy(&audioFormat, buf + chunkDataStart, 2);
+        memcpy(&channels, buf + chunkDataStart + 2, 2);
+        memcpy(&rateOut, buf + chunkDataStart + 4, 4);
+        memcpy(&bitsPerSample, buf + chunkDataStart + 14, 2);
+        sawFmt = true;
+        formatOk = (audioFormat == 1 && channels == 1 && bitsPerSample == 16 && rateOut > 0);
+      }
+      offset = chunkDataStart + chunkSize + (chunkSize & 1U);
+      if (offset > len) return false;
+    }
+    return false;
+  }
+
+  // Tracks the WAV "data" chunk's declared size purely for diagnostics
+  // (logged in finish()). NOT used to truncate playback: Sarvam's streaming
+  // endpoint's declared size turned out to be an unreliable placeholder, and
+  // clipping on it was cutting off real trailing audio — worse than the
+  // faint artifact it was meant to fix. feedPcm() now always plays every
+  // byte it's given; only the natural end of the HTTP body ends the stream.
+  void feedPcm(const uint8_t* data, size_t len) {
+    if (aborted || len == 0) return;
+    pcmBytesConsumed += len;
+    writePcm(data, len);
+  }
+
+  void writePcm(const uint8_t* data, size_t len) {
+    size_t pos = 0;
+    size_t count = 0;
+    if (hasOddByte && len > 0) {
+      uint8_t pair[2] = {oddByte, data[0]};
+      int16_t sample;
+      memcpy(&sample, pair, sizeof(sample));
+      stereoChunk[0] = sample;
+      stereoChunk[1] = sample;
+      count = 1;
+      pos = 1;
+      hasOddByte = false;
+      pcmBytesQueued += 2;
+    }
+    while (!aborted && pos + 1 < len) {
+      int16_t sample;
+      memcpy(&sample, data + pos, sizeof(sample));
+      stereoChunk[count * 2] = sample;
+      stereoChunk[count * 2 + 1] = sample;
+      count++;
+      pos += 2;
+      pcmBytesQueued += 2;
+      if (count == IO_CHUNK) {
+        flushChunk(count);
+        count = 0;
+      }
+    }
+    if (!aborted && count > 0) flushChunk(count);
+    if (!aborted && pos < len) {
+      hasOddByte = true;
+      oddByte = data[pos];
+    }
+  }
+
+  void flushChunk(size_t sampleCount) {
+    const size_t bytes = sampleCount * 2 * sizeof(int16_t);
+    if (!audioRing || xRingbufferSend(audioRing, stereoChunk, bytes, portMAX_DELAY) != pdTRUE) {
+      Serial.println("TTS audio ring buffer write failed.");
+      aborted = true;
+    }
+  }
+
+  static void audioTaskThunk(void* arg) {
+    static_cast<WavStreamPlayer*>(arg)->audioTaskLoop();
+  }
+
+  void audioTaskLoop() {
+    static const int16_t kSilenceChunk[IO_CHUNK * 2] = {0};
+
+    while (true) {
+      // Don't start draining until a cushion is buffered (or the producer
+      // already finished, e.g. very short clips) — avoids an underrun right
+      // at the start of playback before the ring has filled at all.
+      if (!primed) {
+        size_t freeBytes = xRingbufferGetCurFreeSize(audioRing);
+        if (producerFinished || freeBytes <= RING_BYTES - PRIME_BYTES) {
+          primed = true;
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(10));
+          continue;
+        }
+      }
+
+      size_t itemSize = 0;
+      uint8_t* item = (uint8_t*)xRingbufferReceiveUpTo(audioRing, &itemSize, pdMS_TO_TICKS(50), IO_CHUNK * 4);
+      if (item) {
+        size_t sent = 0;
+        while (!aborted && sent < itemSize) {
+          size_t bytesWritten = 0;
+          // Bounded wait, not portMAX_DELAY, so this task yields back to the
+          // network-reading loop() task promptly instead of holding core 1.
+          esp_err_t err = i2s_write(i2sPort, item + sent, itemSize - sent, &bytesWritten, pdMS_TO_TICKS(100));
+          if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            Serial.printf("I2S write failed: err=%d bytes=%u\n", (int)err, (unsigned)bytesWritten);
+            aborted = true;
+            break;
+          }
+          sent += bytesWritten;
+        }
+        vRingbufferReturnItem(audioRing, item);
+      } else if (producerFinished || aborted) {
+        break;
+      } else {
+        // Ring buffer starved but more data is still coming — push silence
+        // instead of letting the DMA repeat the last real buffer. This is
+        // what caused the stuttered/repeated-word artifact.
+        size_t bytesWritten = 0;
+        i2s_write(i2sPort, kSilenceChunk, sizeof(kSilenceChunk), &bytesWritten, 0);
+      }
+    }
+    consumerFinished = true;
+    audioTask = nullptr;
+    vTaskDelete(nullptr);
+  }
+
+  void stopAudioTask() {
+    producerFinished = true;
+    if (audioTask) {
+      unsigned long started = millis();
+      while (!consumerFinished && millis() - started < 10000) delay(10);
+      if (audioTask) {
+        vTaskDelete(audioTask);
+        audioTask = nullptr;
+      }
+    }
+    if (audioRing) {
+      vRingbufferDelete(audioRing);
+      audioRing = nullptr;
+    }
+  }
+
+  void restoreSampleRate() {
+    if (configuredSampleRate != requestedSampleRate) {
+      i2s_set_sample_rates(i2sPort, requestedSampleRate);
+      configuredSampleRate = requestedSampleRate;
+    }
+  }
+
+  bool finish() {
+    if (aborted || !headerDone || !validFormat || pcmBytesQueued == 0) {
+      restoreSampleRate();
+      producerFinished = true;
+      return false;
+    }
+    // Flush a trailing leftover odd byte as a zero-padded final sample
+    // instead of silently dropping it — an unflushed last byte was
+    // previously treated as an outright failure, skipping the clean
+    // shutdown path below entirely.
+    if (hasOddByte && !aborted) {
+      uint8_t pad[1] = {0};
+      writePcm(pad, 1);
+    }
+    // Push a short run of true silence through the SAME ring-buffer path
+    // used for normal audio chunks (not a separate direct i2s_write from
+    // this thread). i2s_write() copies data into fixed-size DMA buffer
+    // nodes; if the very last real chunk doesn't exactly fill one, the
+    // unwritten tail of that node can retain stale bytes left over from
+    // earlier in the stream (DMA buffers are reused circularly and aren't
+    // auto-zeroed) — heard as a tiny repeated/garbled last character.
+    // Writing several IO_CHUNK-sized zero chunks here, using the exact same
+    // call path/granularity as real audio, ensures that node gets fully and
+    // cleanly overwritten with true silence.
+    if (!aborted) {
+      static const int16_t kTailSilence[IO_CHUNK * 2] = {0};
+      for (int i = 0; i < 6 && !aborted; i++) {
+        if (!audioRing || xRingbufferSend(audioRing, kTailSilence, sizeof(kTailSilence), portMAX_DELAY) != pdTRUE) {
+          Serial.println("TTS tail-silence flush failed.");
+          aborted = true;
+        }
+      }
+    }
+    producerFinished = true;
+    unsigned long started = millis();
+    while (!consumerFinished && millis() - started < 180000) delay(10);
+    if (!consumerFinished || aborted) {
+      Serial.println("TTS audio consumer did not finish cleanly.");
+      restoreSampleRate();
+      return false;
+    }
+    const size_t silenceSamples = 256 * 8;
+    int16_t silence[256 * 2] = {0};
+    size_t done = 0;
+    while (done < silenceSamples) {
+      size_t n = min((size_t)256, silenceSamples - done);
+      size_t bytesWritten = 0;
+      if (i2s_write(i2sPort, silence, n * 2 * sizeof(int16_t), &bytesWritten, portMAX_DELAY) != ESP_OK ||
+          bytesWritten != n * 2 * sizeof(int16_t)) {
+        Serial.println("I2S silence flush failed.");
+        aborted = true;
+        break;
+      }
+      done += n;
+    }
+    restoreSampleRate();
+    Serial.printf("Streamed playback %s: %.2f seconds of audio.\n",
+                  aborted ? "failed" : "done", (float)(pcmBytesQueued / 2) / sampleRate);
+    if (dataChunkSize > 0) {
+      long diff = (long)pcmBytesConsumed - (long)dataChunkSize;
+      Serial.printf("[DEBUG] WAV data chunk declared %u bytes, actually received %u bytes (diff %ld)\n",
+                    (unsigned)dataChunkSize, (unsigned)pcmBytesConsumed, diff);
+    }
+    return !aborted;
+  }
 };
 
 // ---------------- Mic (INMP441) — I2S_NUM_0, RX ----------------
@@ -129,6 +439,13 @@ String ttsLanguageCode(const String& code) {
 // ============================================================================
 
 void setupWiFi() {
+  // FIX: disable Wi-Fi modem sleep. By default the ESP32 radio power-saves
+  // between packets, which injects random ~10-100+ms latency spikes into
+  // TCP reads. During TTS streaming that's exactly what starves the ring
+  // buffer mid-playback and causes the DMA to repeat the last audio block
+  // (heard as a stuttered/repeated word). This alone often fixes most of
+  // the *remaining* jitter after the ring-buffer/DMA fixes below.
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("Connecting to WiFi");
   while (WiFi.status() != WL_CONNECTED) {
@@ -136,6 +453,7 @@ void setupWiFi() {
     Serial.print(".");
   }
   Serial.println("\nConnected: " + WiFi.localIP().toString());
+  Serial.printf("Wi-Fi sleep mode: %d (0 = disabled)\n", (int)WiFi.getSleep());
 }
 
 void setupMic() {
@@ -169,8 +487,8 @@ void setupSpeaker() {
     .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,   // we duplicate mono -> both channels for full volume
     .communication_format = I2S_COMM_FORMAT_STAND_I2S,
     .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 8,
-    .dma_buf_len = 256,
+    .dma_buf_count = 12,   // was 8 — more internal cushion against app-level hiccups
+    .dma_buf_len = 512,    // was 256
     .use_apll = false
   };
   i2s_pin_config_t pin_config = {
@@ -467,16 +785,12 @@ String askGroq(const String& userText) {
 // STEP 3: Sarvam TTS — reply text -> WAV bytes -> play on MAX98357A
 // ============================================================================
 
-#define TTS_MAX_SECONDS 60
-#define TTS_MAX_BYTES (TTS_SAMPLE_RATE * 2 * TTS_MAX_SECONDS)   // cap: 60s of 16-bit mono audio (~1.92MB), well within PSRAM headroom
-
-void playWav(uint8_t* wavData, size_t wavLen);
-
+// ============================================================================
+// STEP 3: Sarvam TTS — stream WAV bytes directly to the MAX98357A
+// ============================================================================
 void speakWithSarvamTTS(const String& text) {
   if (text.length() == 0) return;
-
   HTTPClient http;
-  // /stream returns raw audio bytes directly (no JSON/base64 wrapper) -> simplest for the ESP32
   http.begin("https://api.sarvam.ai/text-to-speech/stream");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("api-subscription-key", SARVAM_API_KEY);
@@ -484,145 +798,34 @@ void speakWithSarvamTTS(const String& text) {
   JsonDocument req;
   req["text"] = text;
   req["model"] = "bulbul:v3";
-  req["target_language_code"] = ttsLanguageCode(detectedLanguageCode);   // matches the language the user actually spoke
-  req["speaker"] = "simran";                // default voice for bulbul:v3; swap for any name from the list below
-  // valid bulbul:v3 speakers: aditya, ritu, ashutosh, priya, neha, rahul, pooja, rohan,
-  // simran, kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa, kabir,
-  // aayan, shubh, advait, anand, tanya, tarun, sunny, mani, gokul, vijay, shruti, suhani,
-  // mohit, kavitha, rehan, soham, rupali, niharika
+  req["target_language_code"] = ttsLanguageCode(detectedLanguageCode);
+  req["speaker"] = "simran";
   req["pace"] = 1;
   req["speech_sample_rate"] = TTS_SAMPLE_RATE;
-  req["output_audio_codec"] = "wav";       // ask for WAV, not mp3 — ESP32 can't decode mp3 without extra libs
+  req["output_audio_codec"] = "wav";
 
   String reqBody;
   serializeJson(req, reqBody);
-
-  Serial.println("Sending to Sarvam TTS (stream)...");
+  Serial.println("Sending to Sarvam TTS (streaming playback)...");
   int httpCode = http.POST(reqBody);
-
   if (httpCode == 200) {
-    uint8_t* wavBytes = (uint8_t*) ps_malloc(TTS_MAX_BYTES);
-    if (!wavBytes) {
-      Serial.println("Failed to allocate TTS audio buffer!");
-      http.end();
-      return;
+    WavStreamPlayer player(I2S_SPK_PORT, TTS_SAMPLE_RATE);
+    int written = http.writeToStream(&player);
+    if (written < 0) Serial.printf("TTS stream error: %d\n", written);
+    Serial.printf("TTS stream bytes consumed: %d\n", written);
+    if (player.aborted) {
+      Serial.println("TTS streaming aborted; incomplete or unsupported audio was not completed.");
+    } else if (!player.headerDone) {
+      Serial.println("TTS response ended before a valid WAV data chunk was found.");
+    } else if (!player.finish()) {
+      Serial.println("TTS playback did not finish cleanly.");
     }
-
-    BufferStream memStream(wavBytes, TTS_MAX_BYTES);
-    int written = http.writeToStream(&memStream);   // handles chunked de-framing internally
-    size_t total = memStream.len;
-
-    if (written < 0) {
-      Serial.printf("writeToStream error: %d\n", written);
-    }
-
-    Serial.printf("Received %u bytes of audio.\n", (unsigned)total);
-
-    if (memStream.overflowed) {
-      // The response was longer than TTS_MAX_BYTES (%d seconds) and got cut off mid-download.
-      // Playing it would just repeat the old silent-truncation bug, so refuse instead.
-      Serial.printf("TTS response exceeded the %ds buffer cap (TTS_MAX_BYTES) and was cut off "
-                     "mid-download — refusing to play partial audio. "
-                     "Increase TTS_MAX_SECONDS if replies are regularly this long.\n", TTS_MAX_SECONDS);
-    } else if (total > 44) {
-      playWav(wavBytes, total);
-    } else {
-      Serial.println("No usable audio data received, skipping playback.");
-    }
-    free(wavBytes);
   } else {
     Serial.printf("TTS HTTP error: %d\n", httpCode);
     Serial.println(http.getString());
   }
   http.end();
 }
-
-// Parses a WAV file's chunks to find the real "data" payload (instead of assuming a
-// fixed 44-byte header — Sarvam's WAV can include extra chunks before the audio data,
-// and blindly skipping 44 bytes misaligns every sample after it, which sounds like
-// static/crackle). Also reads the actual sample rate from the "fmt " chunk and
-// reconfigures I2S to match, in case it differs from what we requested.
-void playWav(uint8_t* wavData, size_t wavLen) {
-  if (wavLen < 12 || memcmp(wavData, "RIFF", 4) != 0 || memcmp(wavData + 8, "WAVE", 4) != 0) {
-    Serial.println("Not a valid WAV file, skipping playback.");
-    return;
-  }
-
-  size_t offset = 12;
-  uint32_t sampleRate = TTS_SAMPLE_RATE;
-  uint8_t* pcm = nullptr;
-  size_t pcmBytes = 0;
-
-  while (offset + 8 <= wavLen) {
-    char chunkId[5] = {0};
-    memcpy(chunkId, wavData + offset, 4);
-    uint32_t chunkSize;
-    memcpy(&chunkSize, wavData + offset + 4, 4);
-    size_t chunkDataStart = offset + 8;
-
-    if (memcmp(chunkId, "fmt ", 4) == 0 && chunkDataStart + 8 <= wavLen) {
-      memcpy(&sampleRate, wavData + chunkDataStart + 4, 4);  // sampleRate is bytes 4..7 of fmt chunk
-    } else if (memcmp(chunkId, "data", 4) == 0) {
-      pcm = wavData + chunkDataStart;
-      pcmBytes = min((size_t)chunkSize, wavLen - chunkDataStart);
-      break;
-    }
-
-    offset = chunkDataStart + chunkSize + (chunkSize % 2);  // chunks are word-aligned
-  }
-
-  if (!pcm || pcmBytes == 0) {
-    Serial.println("No 'data' chunk found in WAV, skipping playback.");
-    return;
-  }
-
-  if (sampleRate != TTS_SAMPLE_RATE) {
-    Serial.printf("WAV sample rate is %u, reconfiguring I2S (was %d)...\n", sampleRate, TTS_SAMPLE_RATE);
-    i2s_set_sample_rates(I2S_SPK_PORT, sampleRate);
-  }
-
-  int16_t* samples = (int16_t*)pcm;
-  size_t numSamples = pcmBytes / sizeof(int16_t);
-
-  Serial.printf("Playing %.2f seconds of audio...\n", (float)numSamples / sampleRate);
-
-  const size_t CHUNK = 256;
-  int16_t stereoChunk[CHUNK * 2];
-  size_t written = 0;
-
-  while (written < numSamples) {
-    size_t n = min(CHUNK, numSamples - written);
-    for (size_t i = 0; i < n; i++) {
-      stereoChunk[i * 2] = samples[written + i];       // left
-      stereoChunk[i * 2 + 1] = samples[written + i];   // right
-    }
-    size_t bytesWritten = 0;
-    i2s_write(I2S_SPK_PORT, stereoChunk, n * 2 * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
-    written += n;
-  }
-
-  // The I2S peripheral keeps cycling its DMA buffer ring continuously (it's the bus
-  // master, so BCLK/WS never stop). Without this, the last ~2048 samples worth of
-  // buffers keep re-transmitting their stale contents in a loop after real audio ends
-  // — which is heard as the last word repeating. Pushing silence through flushes them.
-  {
-    const size_t SILENCE_SAMPLES = 256 * 8;  // matches dma_buf_len * dma_buf_count
-    int16_t silenceChunk[256 * 2] = {0};
-    size_t silenceWritten = 0;
-    while (silenceWritten < SILENCE_SAMPLES) {
-      size_t n = min((size_t)256, SILENCE_SAMPLES - silenceWritten);
-      size_t bw = 0;
-      i2s_write(I2S_SPK_PORT, silenceChunk, n * 2 * sizeof(int16_t), &bw, portMAX_DELAY);
-      silenceWritten += n;
-    }
-  }
-
-  if (sampleRate != TTS_SAMPLE_RATE) {
-    i2s_set_sample_rates(I2S_SPK_PORT, TTS_SAMPLE_RATE);  // restore default for next call
-  }
-  Serial.println("Playback done.");
-}
-
 // ============================================================================
 // MAIN LOOP — with per-stage latency timing (STT / Groq / TTS)
 // ============================================================================
