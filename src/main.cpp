@@ -451,6 +451,10 @@ public:
 #define VAD_END_SILENCE_MS      1200  // stop after this much silence once speech started
 #define VAD_NO_SPEECH_TIMEOUT_MS 4000 // give up if nobody speaks after the wake word
 #define VAD_DEBUG               0     // 1 = print levels while recording
+#define FOLLOWUP_ENABLED      1      // 1 = keep listening after Ruby answers, no "Hey Ruby" needed
+#define FOLLOWUP_WINDOW_MS    8000   // how long to wait for you to speak again
+#define FOLLOWUP_SETTLE_MS    400    // pause after Ruby stops talking so it doesn't hear its own echo
+#define VAD_MIN_SPEECH_MS     200    // ignore noise blips shorter than this
 
 
 int16_t* audioBuffer;     // PSRAM, filled during recording
@@ -707,11 +711,11 @@ bool listenForWakeWord() {
 
 // Records the spoken command after the wake word. Stops when the speaker goes
 // quiet, when nobody speaks, or when the PSRAM buffer is full.
-void recordUntilSilence() {
+void recordUntilSilence(uint32_t noSpeechTimeoutMs) {
   Serial.println("Listening for your command...");
   samplesRecorded = 0;
 
-  // Drop the backlog (it still contains the tail of "Hey Ruby")
+  // Drop the backlog (tail of "Hey Ruby", or echo of Ruby's own reply)
   uint8_t junk[1024];
   size_t br = 0;
   do { i2s_read(I2S_MIC_PORT, junk, sizeof(junk), &br, 0); } while (br > 0);
@@ -720,9 +724,11 @@ void recordUntilSilence() {
   size_t bytesRead = 0;
   float ambient = VAD_MIN_LEVEL / 3.0f;
   bool speechStarted = false;
-  uint32_t silenceMs = 0, elapsedMs = 0;
+  uint32_t silenceMs = 0, elapsedMs = 0, voicedMs = 0;
 
   while (samplesRecorded < SAMPLES_MAX) {
+    if (digitalRead(BUTTON_PIN) == LOW) { samplesRecorded = 0; return; }   // button takes over
+
     i2s_read(I2S_MIC_PORT, rawBuf, sizeof(rawBuf), &bytesRead, portMAX_DELAY);
     int got = bytesRead / sizeof(int32_t);
     if (got <= 0) continue;
@@ -747,18 +753,20 @@ void recordUntilSilence() {
     if (level > thr) {
       speechStarted = true;
       silenceMs = 0;
+      voicedMs += blockMs;
     } else {
       ambient = ambient * 0.95f + level * 0.05f;   // track room noise only while quiet
       if (speechStarted) silenceMs += blockMs;
     }
 
     if (speechStarted && silenceMs >= VAD_END_SILENCE_MS) break;
-    if (!speechStarted && elapsedMs >= VAD_NO_SPEECH_TIMEOUT_MS) {
-      Serial.println("No speech after wake word.");
-      samplesRecorded = 0;   // loop() ignores recordings < 0.25 s
+    if (!speechStarted && elapsedMs >= noSpeechTimeoutMs) {
+      Serial.println("No speech heard.");
+      samplesRecorded = 0;
       break;
     }
   }
+  if (voicedMs < VAD_MIN_SPEECH_MS) samplesRecorded = 0;   // too short to be a real command
   Serial.printf("Recording done: %.2f seconds captured.\n", (float)samplesRecorded / SAMPLE_RATE);
 }
 
@@ -1059,17 +1067,36 @@ void speakWithSarvamTTS(const String& text) {
 // MAIN LOOP — with per-stage latency timing (STT / Groq / TTS)
 // ============================================================================
 
+static bool followUpActive = false;   // true = Ruby is in a conversation, listening without "Hey Ruby"
+
+// Short sign-offs end the conversation (Ruby still answers them first)
+static bool isEndPhrase(String t) {
+  t.toLowerCase();
+  if (t.length() > 40) return false;
+  const char* phrases[] = {"that's all", "thats all", "that is all", "thank you", "thanks",
+                           "stop listening", "goodbye", "bye", "bas itna", "shukriya", "dhanyavad"};
+  for (const char* p : phrases) if (t.indexOf(p) >= 0) return true;
+  return false;
+}
+
 void loop() {
-  // Note: continuous blinking no longer needs a call here — it runs on its
-  // own FreeRTOS task on core 0 (started in setupHardware()), independent
-  // of this loop. See blink_task.cpp.
-
   bool buttonPressed = (digitalRead(BUTTON_PIN) == LOW);
-  bool wakeTriggered = !buttonPressed && listenForWakeWord();   // blocks ~250 ms while listening
+  bool wakeTriggered = !buttonPressed && !followUpActive && listenForWakeWord();   // blocks ~250 ms while listening
+  bool inFollowUp    = !buttonPressed && followUpActive;
 
-  if (buttonPressed || wakeTriggered) {
-    if (buttonPressed) recordWhileHeld();
-    else               recordUntilSilence();
+  if (buttonPressed || wakeTriggered || inFollowUp) {
+    bool answered = false;
+    bool endConversation = false;
+
+    if (buttonPressed) {
+      followUpActive = false;
+      recordWhileHeld();
+    } else if (inFollowUp) {
+      delay(FOLLOWUP_SETTLE_MS);                   // let the echo of Ruby's own voice die down
+      recordUntilSilence(FOLLOWUP_WINDOW_MS);
+    } else {
+      recordUntilSilence(VAD_NO_SPEECH_TIMEOUT_MS);
+    }
 
     if (samplesRecorded > SAMPLE_RATE / 4) {   // ignore accidental taps < 0.25s
       unsigned long sttStart = millis();
@@ -1083,24 +1110,31 @@ void loop() {
         unsigned long groqMs = millis() - groqStart;
         Serial.printf("[TIMING] Groq: %lu ms\n", groqMs);
 
-        reply = parseAndExecuteActions(reply);   // run any GPIO/servo/OLED action, strip tags before speaking
+        reply = parseAndExecuteActions(reply);
 
-        // Note: this includes both the network download AND local speaker playback,
-        // since that's the full "TTS step" as experienced. If you want just the wait
-        // before audio starts (excluding playback time), add a split timestamp inside
-        // speakWithSarvamTTS() right after http.writeToStream() returns.
         unsigned long ttsStart = millis();
         speakWithSarvamTTS(reply);
         unsigned long ttsMs = millis() - ttsStart;
         Serial.printf("[TIMING] TTS (download + playback): %lu ms\n", ttsMs);
-
         Serial.printf("[TIMING] Total (STT + Groq + TTS): %lu ms\n", sttMs + groqMs + ttsMs);
+
+        answered = true;
+        endConversation = isEndPhrase(transcript);
       } else {
         Serial.println("Empty transcript, skipping LLM/TTS calls to save credits.");
       }
     } else {
-      Serial.println("Too short, ignored.");
+      Serial.println(inFollowUp ? "No follow-up heard." : "Too short, ignored.");
     }
-    resumeWakeWordListening();   // flush mic + reset wake-word state after speaking
+
+#if FOLLOWUP_ENABLED
+    followUpActive = answered && !endConversation;
+#else
+    followUpActive = false;
+#endif
+    if (!followUpActive) {
+      Serial.println("Back to waiting for 'Hey Ruby'.");
+      resumeWakeWordListening();   // flush mic + reset wake-word state
+    }
   }
 }
