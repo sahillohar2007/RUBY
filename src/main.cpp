@@ -43,7 +43,7 @@
 #include "secrets.h"
 #include "hardware_registry.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
-
+#include <loharsahil-project-1_inferencing.h>
 // WavStreamPlayer receives de-chunked Sarvam WAV bytes, validates the WAV
 // header, and places converted stereo PCM into a FreeRTOS byte ring buffer.
 // A separate task drains that ring buffer into I2S. This keeps network reads
@@ -78,6 +78,7 @@ public:
   volatile bool consumerFinished = false;
   volatile bool primed = false;
   unsigned long starvedSinceMs = 0;   // 0 = not currently starved; set on first empty poll
+  volatile uint32_t silenceInjects = 0;
 
   WavStreamPlayer(i2s_port_t port, uint32_t reqRate)
     : i2sPort(port), requestedSampleRate(reqRate), sampleRate(reqRate), configuredSampleRate(reqRate) {
@@ -312,6 +313,7 @@ public:
         unsigned long now = millis();
         if (starvedSinceMs == 0) starvedSinceMs = now;
         if (now - starvedSinceMs >= 60) {
+          silenceInjects++;
           size_t bytesWritten = 0;
           i2s_write(i2sPort, kSilenceChunk, sizeof(kSilenceChunk), &bytesWritten, pdMS_TO_TICKS(15));
         }
@@ -411,6 +413,7 @@ public:
       Serial.printf("[DEBUG] WAV data chunk declared %u bytes, actually received %u bytes (diff %ld)\n",
                     (unsigned)dataChunkSize, (unsigned)pcmBytesConsumed, diff);
     }
+    Serial.printf("[DEBUG] audio ran dry %u times\n", (unsigned)silenceInjects); 
     return !aborted;
   }
 };
@@ -434,6 +437,21 @@ public:
 #define MAX_RECORD_SECONDS 12                         // hard cap so PSRAM buffer has a fixed size
 #define SAMPLES_MAX        (SAMPLE_RATE * MAX_RECORD_SECONDS)
 #define TTS_SAMPLE_RATE    16000                        // ask Sarvam TTS for 16kHz (cheaper/smaller than 24kHz default)
+
+// ---------------- Wake word ("Hey Ruby") + command capture settings ----------------
+#define WAKE_WORD_ENABLED     1       // set to 0 to go back to button-only
+#define WAKE_LABEL            "hey_ruby"
+#define WAKE_THRESHOLD        0.10f   // raise if it false-triggers, lower if it misses you
+#define WAKE_HITS_REQUIRED    1       // consecutive 250 ms slices above threshold
+#define WAKE_SAMPLE_SHIFT     14      // same 32->16 bit shift as recordWhileHeld()
+#define WAKE_DEBUG_SCORES     1       // 1 = print hey_ruby score every slice (for tuning)
+
+// Command capture after wake word (simple energy-based end-of-speech detection)
+#define VAD_MIN_LEVEL           250   // mean |sample| that counts as speech (tune via VAD debug)
+#define VAD_END_SILENCE_MS      1200  // stop after this much silence once speech started
+#define VAD_NO_SPEECH_TIMEOUT_MS 4000 // give up if nobody speaks after the wake word
+#define VAD_DEBUG               0     // 1 = print levels while recording
+
 
 int16_t* audioBuffer;     // PSRAM, filled during recording
 size_t   samplesRecorded = 0;
@@ -499,8 +517,8 @@ void setupMic() {
     .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
     .communication_format = I2S_COMM_FORMAT_STAND_I2S,
     .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-    .dma_buf_count = 8,
-    .dma_buf_len = 256,
+    .dma_buf_count = 16,   // was 8 — ~0.5s of cushion so wake-word inference never drops mic samples
+    .dma_buf_len = 512,    // was 256
     .use_apll = false
   };
   i2s_pin_config_t pin_config = {
@@ -524,7 +542,8 @@ void setupSpeaker() {
     .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
     .dma_buf_count = 12,   // was 8 — more internal cushion against app-level hiccups
     .dma_buf_len = 512,    // was 256
-    .use_apll = false
+    .use_apll = false,
+    .tx_desc_auto_clear = true  
   };
   i2s_pin_config_t pin_config = {
     .bck_io_num = I2S_SPK_BCLK,
@@ -554,7 +573,10 @@ void setup() {
   setupSpeaker();
   setupHardware();
 
-  Serial.println("Ready. Hold the button and speak, then release.");
+  run_classifier_init();   // Edge Impulse continuous-inference state (wake word)
+  Serial.printf("Wake word: say \"Hey Ruby\" (threshold %.2f, %d consecutive hits). Model: %d Hz, %d-sample slices.\n",
+                WAKE_THRESHOLD, WAKE_HITS_REQUIRED, EI_CLASSIFIER_FREQUENCY, EI_CLASSIFIER_SLICE_SIZE);
+  Serial.println("Ready. Say \"Hey Ruby\", or hold the button and speak, then release.");
 }
 
 // ============================================================================
@@ -580,6 +602,161 @@ void recordWhileHeld() {
       if (sample > 32767) sample = 32767;
       if (sample < -32768) sample = -32768;
       audioBuffer[samplesRecorded++] = (int16_t)sample;
+    }
+  }
+  Serial.printf("Recording done: %.2f seconds captured.\n", (float)samplesRecorded / SAMPLE_RATE);
+}
+
+// ============================================================================
+// WAKE WORD ("Hey Ruby") — Edge Impulse keyword-spotting model
+//
+// While idle, loop() calls listenForWakeWord(). Each call reads one 250 ms
+// slice from the mic and runs run_classifier_continuous() on it. When the
+// "hey_ruby" class stays above WAKE_THRESHOLD for WAKE_HITS_REQUIRED slices in
+// a row, recordUntilSilence() captures the command (auto-stop on silence) and
+// the normal STT -> Groq -> TTS pipeline runs. The push-to-talk button still
+// works exactly as before and takes priority.
+// ============================================================================
+
+static int16_t wakeSlice[EI_CLASSIFIER_SLICE_SIZE];
+static int     wakeHits = 0;
+static int     wakeWarmup = EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW;  // ignore first window after (re)start
+static int     wakeLabelIdx = -1;
+
+static int wakeGetData(size_t offset, size_t length, float* out_ptr) {
+  return numpy::int16_to_float(&wakeSlice[offset], out_ptr, length);
+}
+
+// Reads exactly one slice (EI_CLASSIFIER_SLICE_SIZE samples) from the mic.
+static bool readWakeSlice() {
+  int32_t raw[256];
+  size_t filled = 0;
+  while (filled < EI_CLASSIFIER_SLICE_SIZE) {
+    size_t want = EI_CLASSIFIER_SLICE_SIZE - filled;
+    if (want > 256) want = 256;
+    size_t bytesRead = 0;
+    if (i2s_read(I2S_MIC_PORT, raw, want * sizeof(int32_t), &bytesRead, portMAX_DELAY) != ESP_OK) return false;
+    size_t got = bytesRead / sizeof(int32_t);
+    for (size_t i = 0; i < got && filled < EI_CLASSIFIER_SLICE_SIZE; i++) {
+      int32_t v = raw[i] >> WAKE_SAMPLE_SHIFT;
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      wakeSlice[filled++] = (int16_t)v;
+    }
+  }
+  return true;
+}
+
+// Call after any conversation / button recording: drop stale mic audio and
+// reset the model's sliding window so the assistant's own voice can't trigger it.
+void resumeWakeWordListening() {
+  uint8_t junk[1024];
+  size_t br = 0;
+  do { i2s_read(I2S_MIC_PORT, junk, sizeof(junk), &br, 0); } while (br > 0);
+  run_classifier_init();
+  wakeHits = 0;
+  wakeWarmup = EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW;
+}
+
+// Returns true once per detected "Hey Ruby". Blocks ~250 ms (one slice).
+bool listenForWakeWord() {
+#if !WAKE_WORD_ENABLED
+  delay(20);
+  return false;
+#else
+  if (wakeLabelIdx < 0) {
+    for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+      if (strcmp(ei_classifier_inferencing_categories[i], WAKE_LABEL) == 0) { wakeLabelIdx = (int)i; break; }
+    }
+    if (wakeLabelIdx < 0) {
+      Serial.println("Wake word label \"" WAKE_LABEL "\" not found in model — check WAKE_LABEL.");
+      delay(1000);
+      return false;
+    }
+  }
+
+  if (!readWakeSlice()) return false;
+
+  signal_t sig;
+  sig.total_length = EI_CLASSIFIER_SLICE_SIZE;
+  sig.get_data = &wakeGetData;
+
+  ei_impulse_result_t res = {};
+  EI_IMPULSE_ERROR err = run_classifier_continuous(&sig, &res, false);
+  if (err != EI_IMPULSE_OK) {
+    Serial.printf("Wake word inference failed (%d)\n", (int)err);
+    return false;
+  }
+
+  if (wakeWarmup > 0) { wakeWarmup--; return false; }
+
+  float score = res.classification[wakeLabelIdx].value;
+#if WAKE_DEBUG_SCORES
+  Serial.printf("[wake] %s=%.2f\n", WAKE_LABEL, score);
+#endif
+
+  if (score >= WAKE_THRESHOLD) wakeHits++; else wakeHits = 0;
+  if (wakeHits >= WAKE_HITS_REQUIRED) {
+    wakeHits = 0;
+    Serial.printf("*** Wake word detected (score %.2f) ***\n", score);
+    return true;
+  }
+  return false;
+#endif
+}
+
+// Records the spoken command after the wake word. Stops when the speaker goes
+// quiet, when nobody speaks, or when the PSRAM buffer is full.
+void recordUntilSilence() {
+  Serial.println("Listening for your command...");
+  samplesRecorded = 0;
+
+  // Drop the backlog (it still contains the tail of "Hey Ruby")
+  uint8_t junk[1024];
+  size_t br = 0;
+  do { i2s_read(I2S_MIC_PORT, junk, sizeof(junk), &br, 0); } while (br > 0);
+
+  int32_t rawBuf[256];
+  size_t bytesRead = 0;
+  float ambient = VAD_MIN_LEVEL / 3.0f;
+  bool speechStarted = false;
+  uint32_t silenceMs = 0, elapsedMs = 0;
+
+  while (samplesRecorded < SAMPLES_MAX) {
+    i2s_read(I2S_MIC_PORT, rawBuf, sizeof(rawBuf), &bytesRead, portMAX_DELAY);
+    int got = bytesRead / sizeof(int32_t);
+    if (got <= 0) continue;
+
+    uint32_t absSum = 0;
+    for (int i = 0; i < got && samplesRecorded < SAMPLES_MAX; i++) {
+      int32_t v = rawBuf[i] >> 14;     // same conversion as recordWhileHeld()
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      audioBuffer[samplesRecorded++] = (int16_t)v;
+      absSum += (uint32_t)(v < 0 ? -v : v);
+    }
+    float level = (float)absSum / got;
+    uint32_t blockMs = (uint32_t)got * 1000 / SAMPLE_RATE;
+    elapsedMs += blockMs;
+
+    float thr = ambient * 3.0f;
+    if (thr < VAD_MIN_LEVEL) thr = VAD_MIN_LEVEL;
+#if VAD_DEBUG
+    Serial.printf("[vad] level=%.0f thr=%.0f\n", level, thr);
+#endif
+    if (level > thr) {
+      speechStarted = true;
+      silenceMs = 0;
+    } else {
+      ambient = ambient * 0.95f + level * 0.05f;   // track room noise only while quiet
+      if (speechStarted) silenceMs += blockMs;
+    }
+
+    if (speechStarted && silenceMs >= VAD_END_SILENCE_MS) break;
+    if (!speechStarted && elapsedMs >= VAD_NO_SPEECH_TIMEOUT_MS) {
+      Serial.println("No speech after wake word.");
+      samplesRecorded = 0;   // loop() ignores recordings < 0.25 s
+      break;
     }
   }
   Serial.printf("Recording done: %.2f seconds captured.\n", (float)samplesRecorded / SAMPLE_RATE);
@@ -887,8 +1064,12 @@ void loop() {
   // own FreeRTOS task on core 0 (started in setupHardware()), independent
   // of this loop. See blink_task.cpp.
 
-  if (digitalRead(BUTTON_PIN) == LOW) {
-    recordWhileHeld();
+  bool buttonPressed = (digitalRead(BUTTON_PIN) == LOW);
+  bool wakeTriggered = !buttonPressed && listenForWakeWord();   // blocks ~250 ms while listening
+
+  if (buttonPressed || wakeTriggered) {
+    if (buttonPressed) recordWhileHeld();
+    else               recordUntilSilence();
 
     if (samplesRecorded > SAMPLE_RATE / 4) {   // ignore accidental taps < 0.25s
       unsigned long sttStart = millis();
@@ -920,6 +1101,6 @@ void loop() {
     } else {
       Serial.println("Too short, ignored.");
     }
+    resumeWakeWordListening();   // flush mic + reset wake-word state after speaking
   }
-  delay(20);
 }
