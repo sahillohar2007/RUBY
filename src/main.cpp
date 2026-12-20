@@ -44,6 +44,7 @@
 #include "hardware_registry.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
 #include <loharsahil-project-1_inferencing.h>
+#include <time.h>
 // WavStreamPlayer receives de-chunked Sarvam WAV bytes, validates the WAV
 // header, and places converted stereo PCM into a FreeRTOS byte ring buffer.
 // A separate task drains that ring buffer into I2S. This keeps network reads
@@ -432,6 +433,8 @@ public:
 
 // ---------------- Push-to-talk button ----------------
 #define BUTTON_PIN    9      // wire button between GPIO9 and GND, uses internal pull-up
+#define LISTEN_LED_PIN 14      // listening indicator LED, controlled only by the firmware
+static inline void setListeningLed(bool on) { digitalWrite(LISTEN_LED_PIN, on ? HIGH : LOW); }
 
 #define SAMPLE_RATE       16000
 #define MAX_RECORD_SECONDS 12                         // hard cap so PSRAM buffer has a fixed size
@@ -511,6 +514,7 @@ void setupWiFi() {
   }
   Serial.println("\nConnected: " + WiFi.localIP().toString());
   Serial.printf("Wi-Fi sleep mode: %d (0 = disabled)\n", (int)WiFi.getSleep());
+  configTzTime("IST-5:30", "pool.ntp.org", "time.google.com");   // India time, syncs from the internet
 }
 
 void setupMic() {
@@ -565,6 +569,8 @@ void setup() {
   delay(1000);
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(LISTEN_LED_PIN, OUTPUT);
+  setListeningLed(false);
 
   audioBuffer = (int16_t*) ps_malloc(SAMPLES_MAX * sizeof(int16_t));
   if (!audioBuffer) {
@@ -573,6 +579,8 @@ void setup() {
   }
 
   setupWiFi();
+  struct tm timeInfo;
+  Serial.println(getLocalTime(&timeInfo, 8000) ? "Clock synced." : "Clock not synced yet (will keep trying).");
   setupMic();
   setupSpeaker();
   setupHardware();
@@ -890,7 +898,15 @@ String sendToSarvamSTT() {
 // STEP 2: Groq LLM (free tier) — transcript -> reply text
 // ============================================================================
 
-String askGroq(const String& userText) {
+String getTimePromptText() {
+  struct tm t;
+  if (!getLocalTime(&t, 50)) return "The current date and time are not available right now.\n";
+  char buf[80];
+  strftime(buf, sizeof(buf), "%A, %d %B %Y, %I:%M %p", &t);
+  return String("Current date and time (India, IST): ") + buf + ". Use this when the user asks about the time, date or day.\n";
+}
+
+String askGroq(const String& userText, const String& searchContext = "") {
   HTTPClient http;
   // Standard Chat Completions endpoint (NOT /v1/responses). See MODEL NOTE
   // below for why the endpoint choice matters here too.
@@ -921,6 +937,20 @@ String askGroq(const String& userText) {
 
   JsonArray messages = req["messages"].to<JsonArray>();
 
+  String searchRules;
+  if (searchContext.length() == 0) {
+    searchRules =
+      "If the user asks about something current that you cannot know, such as news, weather, sports scores, "
+      "prices or recent events, reply with ONLY <<SEARCH:short query in English>> and nothing else. "
+      "Never guess these. Do not search for the time or date, which you already know.\n";
+  } else {
+    searchRules =
+      "Web search results for the user's question are below. Answer from them in 1-3 short spoken sentences, "
+      "without reading URLs or listing sources. If they do not contain the answer, say you could not find it. "
+      "Do not output a SEARCH tag.\n--- RESULTS ---\n" +
+      (searchContext == "NO_RESULTS" ? String("(none found)") : searchContext) + "\n--- END ---\n";
+  }
+
   JsonObject sysMsg = messages.add<JsonObject>();
   sysMsg["role"] = "system";
   sysMsg["content"] =
@@ -933,14 +963,13 @@ String askGroq(const String& userText) {
     "these generic action tags:\n" +
     buildActionDescriptions() +   // concatenates every registered component's own prompt fragment
     getReservedPinsPromptText() +
-    rgbGetStatusText() +   // live state, e.g. "currently ON, color R=255 G=0 B=0 (red)" — lets the
-                            // model answer "what color is it right now" without any tag at all
+    rgbGetStatusText() + getTimePromptText() +
     "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
     "answer directly from the state info above — do not emit any tags for a pure state question.\n"
     "Include the exact tag(s) anywhere in your reply when hardware action is needed, then give "
     "a short natural spoken confirmation that mentions everything you did. Only act when the user "
     "actually asked for it, and never invent actions the user didn't request. For non-hardware "
-    "questions, just answer directly — do not include any tags at all.\n"
+    "questions, just answer directly — do not include any tags at all.\n" + searchRules +
     "The user's message below is a Romanized (Latin-script) transliteration of speech that "
     "was detected as " + languageName(detectedLanguageCode) +
     ". Understand it as " + languageName(detectedLanguageCode) + " (or Hinglish if that's what it is), "
@@ -994,9 +1023,70 @@ String askGroq(const String& userText) {
   }
   http.end();
 
-  if (reply.length() > 0) {
+  if (reply.length() > 0 && reply.indexOf("<<SEARCH:") < 0) {
     lastUserMsg = userText;
     lastAssistantMsg = reply;
+  }
+  return reply;
+}
+
+String webSearch(const String& query) {
+  HTTPClient http;
+  http.begin("https://api.tavily.com/search");
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " + String(TAVILY_API_KEY));
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+
+  JsonDocument req;
+  req["query"] = query;
+  req["search_depth"] = "basic";      // 1 credit per search
+  req["max_results"] = 3;
+  req["include_answer"] = true;       // short summary written by Tavily
+  String body;
+  serializeJson(req, body);
+
+  String out = "";
+  int code = http.POST(body);
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      const char* answer = doc["answer"] | "";
+      if (strlen(answer) > 0) out += String("Summary: ") + answer + "\n";
+      for (JsonObject r : doc["results"].as<JsonArray>()) {
+        out += String("- ") + (const char*)(r["title"] | "") + ": " + (const char*)(r["content"] | "") + "\n";
+        if (out.length() > 1500) break;
+      }
+    }
+  } else {
+    Serial.printf("Tavily HTTP error: %d\n", code);
+  }
+  http.end();
+  if (out.length() > 1500) out = out.substring(0, 1500);   // keep the follow-up request small
+  return out;
+}
+
+// Asks Groq; if it replies with <<SEARCH:...>>, searches the web and asks again with the results.
+String askRuby(const String& userText) {
+  String reply = askGroq(userText);
+  int s = reply.indexOf("<<SEARCH:");
+  if (s >= 0) {
+    int e = reply.indexOf(">>", s);
+    String query = (e > s) ? reply.substring(s + 9, e) : String("");
+    query.trim();
+    if (query.length() > 0) {
+      Serial.println("Web search: " + query);
+      String results = webSearch(query);
+      reply = askGroq(userText, results.length() > 0 ? results : String("NO_RESULTS"));
+    }
+  }
+  // Safety: never speak a leftover search tag
+  int s2 = reply.indexOf("<<SEARCH:");
+  if (s2 >= 0) {
+    int e2 = reply.indexOf(">>", s2);
+    reply = reply.substring(0, s2) + (e2 > s2 ? reply.substring(e2 + 2) : String(""));
+    reply.trim();
+    if (reply.length() == 0) reply = "Sorry, I could not look that up.";
   }
   return reply;
 }
@@ -1090,12 +1180,18 @@ void loop() {
 
     if (buttonPressed) {
       followUpActive = false;
+      setListeningLed(true);
       recordWhileHeld();
+      setListeningLed(false);
     } else if (inFollowUp) {
       delay(FOLLOWUP_SETTLE_MS);                   // let the echo of Ruby's own voice die down
+      setListeningLed(true);
       recordUntilSilence(FOLLOWUP_WINDOW_MS);
+      setListeningLed(false);
     } else {
+      setListeningLed(true);
       recordUntilSilence(VAD_NO_SPEECH_TIMEOUT_MS);
+      setListeningLed(false);
     }
 
     if (samplesRecorded > SAMPLE_RATE / 4) {   // ignore accidental taps < 0.25s
@@ -1106,7 +1202,7 @@ void loop() {
 
       if (transcript.length() > 0) {
         unsigned long groqStart = millis();
-        String reply = askGroq(transcript);
+        String reply = askRuby(transcript);
         unsigned long groqMs = millis() - groqStart;
         Serial.printf("[TIMING] Groq: %lu ms\n", groqMs);
 

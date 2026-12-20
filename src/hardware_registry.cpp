@@ -19,8 +19,9 @@
 static const int RESERVED_PINS[] = {
   4, 5, 6,                    // INMP441 mic (I2S_NUM_0: WS, SCK, SD)
   15, 16, 17,                 // MAX98357A speaker (I2S_NUM_1: BCLK, LRC, DIN)
-  9,                           // push-to-talk button
-  I2C_SDA_PIN, I2C_SCL_PIN     // OLED I2C bus (see oled_component.h)
+  9,                          // push-to-talk button
+  14,                         // listening indicator LED (firmware only)
+  I2C_SDA_PIN, I2C_SCL_PIN    // OLED I2C bus (see oled_component.h)
 };
 static const int RESERVED_PINS_COUNT = sizeof(RESERVED_PINS) / sizeof(RESERVED_PINS[0]);
 
@@ -41,7 +42,7 @@ String getReservedPinsPromptText() {
     text += String(RESERVED_PINS[i]);
     if (i < RESERVED_PINS_COUNT - 1) text += ", ";
   }
-  text += " are reserved for the audio pipeline, button, and OLED I2C bus — never target these pins.\n";
+  text += " are reserved for the audio pipeline, button, listening LED, and OLED I2C bus — never target these pins.\n";
   return text;
 }
 
