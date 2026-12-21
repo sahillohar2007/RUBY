@@ -36,6 +36,7 @@
 #include <HTTPClient.h>
 #include <driver/i2s.h>
 #include <ArduinoJson.h>
+#include <LittleFS.h>
 #include <Stream.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -463,9 +464,43 @@ static inline void setListeningLed(bool on) { digitalWrite(LISTEN_LED_PIN, on ? 
 int16_t* audioBuffer;     // PSRAM, filled during recording
 size_t   samplesRecorded = 0;
 
-// Very small conversation memory so the LLM has context (keeps cost/latency down)
-String lastUserMsg = "";
-String lastAssistantMsg = "";
+// Multi-turn conversation memory: the last few question/answer pairs, kept in RAM.
+#define MEMORY_MAX_TURNS      6          // how many exchanges to remember
+#define MEMORY_MAX_CHARS      2000       // total size cap, keeps requests small and fast
+#define MEMORY_IDLE_RESET_MS  300000UL   // forget everything after 5 minutes of silence
+
+struct MemoryTurn { String user; String assistant; };
+static MemoryTurn memTurns[MEMORY_MAX_TURNS];
+static int memCount = 0;
+static unsigned long memLastUseMs = 0;
+
+static void memoryClear() {
+  for (int i = 0; i < MEMORY_MAX_TURNS; i++) { memTurns[i].user = ""; memTurns[i].assistant = ""; }
+  memCount = 0;
+}
+
+static size_t memoryChars() {
+  size_t n = 0;
+  for (int i = 0; i < memCount; i++) n += memTurns[i].user.length() + memTurns[i].assistant.length();
+  return n;
+}
+
+static void memoryDropOldest() {
+  for (int i = 1; i < memCount; i++) memTurns[i - 1] = memTurns[i];
+  memCount--;
+  memTurns[memCount].user = "";
+  memTurns[memCount].assistant = "";
+}
+
+static void memoryAdd(const String& user, const String& assistant) {
+  if (memCount == MEMORY_MAX_TURNS) memoryDropOldest();
+  memTurns[memCount].user = user;
+  memTurns[memCount].assistant = assistant;
+  memCount++;
+  while (memCount > 1 && memoryChars() > MEMORY_MAX_CHARS) memoryDropOldest();
+  memLastUseMs = millis();
+}
+
 String detectedLanguageCode = "hi-IN";   // updated after each STT call
 
 // Maps a BCP-47 code to a human-readable name for the LLM prompt.
@@ -564,8 +599,11 @@ void setupSpeaker() {
   i2s_zero_dma_buffer(I2S_SPK_PORT);
 }
 
+static void ltmLoad();   // defined with the long-term memory helpers below
+
 void setup() {
   Serial.begin(115200);
+  ltmLoad();
   delay(1000);
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -906,6 +944,116 @@ String getTimePromptText() {
   return String("Current date and time (India, IST): ") + buf + ". Use this when the user asks about the time, date or day.\n";
 }
 
+// ---------- Long-term memory: short facts saved in flash, survive reboots ----------
+#define LTM_FILE            "/memory.json"
+#define LTM_MAX_FACTS       30
+#define LTM_MAX_FACT_CHARS  120
+
+static String ltmFacts[LTM_MAX_FACTS];
+static int ltmCount = 0;
+
+static void ltmSave() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (int i = 0; i < ltmCount; i++) arr.add(ltmFacts[i]);
+  File f = LittleFS.open(LTM_FILE, "w");
+  if (!f) { Serial.println("Long-term memory: could not write file."); return; }
+  serializeJson(doc, f);
+  f.close();
+}
+
+static void ltmLoad() {
+  if (!LittleFS.begin(true)) { Serial.println("Long-term memory: LittleFS mount failed."); return; }
+  File f = LittleFS.open(LTM_FILE, "r");
+  if (!f) { Serial.println("Long-term memory: no saved facts yet."); return; }
+  JsonDocument doc;
+  if (!deserializeJson(doc, f)) {
+    for (JsonVariant v : doc.as<JsonArray>()) {
+      if (ltmCount >= LTM_MAX_FACTS) break;
+      ltmFacts[ltmCount++] = String((const char*)(v | ""));
+    }
+  }
+  f.close();
+  Serial.printf("Long-term memory: %d facts loaded.\n", ltmCount);
+}
+
+// Returns 1 = added, 0 = ignored (empty or duplicate), -1 = memory full
+static int ltmAdd(String fact) {
+  fact.trim();
+  if (fact.length() < 3) return 0;
+  if (fact.length() > LTM_MAX_FACT_CHARS) fact = fact.substring(0, LTM_MAX_FACT_CHARS);
+  for (int i = 0; i < ltmCount; i++) if (ltmFacts[i].equalsIgnoreCase(fact)) return 0;
+  if (ltmCount >= LTM_MAX_FACTS) return -1;
+  ltmFacts[ltmCount++] = fact;
+  return 1;
+}
+
+// Removes every fact that contains the keyword. Returns how many were removed.
+static int ltmForget(String keyword) {
+  keyword.trim();
+  keyword.toLowerCase();
+  if (keyword.length() < 3) return 0;
+  int removed = 0;
+  for (int i = 0; i < ltmCount;) {
+    String low = ltmFacts[i];
+    low.toLowerCase();
+    if (low.indexOf(keyword) >= 0) {
+      for (int j = i + 1; j < ltmCount; j++) ltmFacts[j - 1] = ltmFacts[j];
+      ltmCount--;
+      ltmFacts[ltmCount] = "";
+      removed++;
+    } else {
+      i++;
+    }
+  }
+  return removed;
+}
+
+String getLongTermMemoryPromptText() {
+  String t = "Saved facts about the user (long-term memory):\n";
+  if (ltmCount == 0) t += "- (nothing saved yet)\n";
+  for (int i = 0; i < ltmCount; i++) t += "- " + ltmFacts[i] + "\n";
+  return t;
+}
+
+// Runs <<REMEMBER:..>>, <<FORGET:..>> and <<FORGET_ALL>> tags and removes them from the reply.
+// Other tags (GPIO, SERVO, ...) are left untouched for parseAndExecuteActions().
+String processMemoryTags(const String& in) {
+  String out = "";
+  bool changed = false, full = false;
+  int i = 0;
+  while (i < (int)in.length()) {
+    int s = in.indexOf("<<", i);
+    if (s < 0) { out += in.substring(i); break; }
+    int e = in.indexOf(">>", s + 2);
+    if (e < 0) { out += in.substring(i); break; }
+    out += in.substring(i, s);
+    String tag = in.substring(s + 2, e);
+    int colon = tag.indexOf(':');
+    String name = colon >= 0 ? tag.substring(0, colon) : tag;
+    String value = colon >= 0 ? tag.substring(colon + 1) : String("");
+    name.trim();
+    value.trim();
+    if (name == "REMEMBER") {
+      int r = ltmAdd(value);
+      if (r == 1) changed = true; else if (r == -1) full = true;
+    } else if (name == "FORGET") {
+      if (ltmForget(value) > 0) changed = true;
+    } else if (name == "FORGET_ALL") {
+      ltmCount = 0;
+      for (int k = 0; k < LTM_MAX_FACTS; k++) ltmFacts[k] = "";
+      changed = true;
+    } else {
+      out += in.substring(s, e + 2);   // not a memory tag, keep it
+    }
+    i = e + 2;
+  }
+  if (changed) { ltmSave(); Serial.printf("Long-term memory updated: %d facts.\n", ltmCount); }
+  out.trim();
+  if (full) out += " My memory is full, so I could not save that.";
+  return out;
+}
+
 String askGroq(const String& userText, const String& searchContext = "") {
   HTTPClient http;
   // Standard Chat Completions endpoint (NOT /v1/responses). See MODEL NOTE
@@ -950,6 +1098,15 @@ String askGroq(const String& userText, const String& searchContext = "") {
       "Do not output a SEARCH tag.\n--- RESULTS ---\n" +
       (searchContext == "NO_RESULTS" ? String("(none found)") : searchContext) + "\n--- END ---\n";
   }
+  searchRules += "Earlier messages are only context. Never repeat an earlier action tag unless the user asks for it again in the latest message.\n";
+  String memoryRules =
+    "LONG-TERM MEMORY: The saved facts above persist across reboots. Use them naturally, for example the user's name. "
+    "When the user asks you to remember something, or states a lasting personal fact (name, preferences, daily schedule, routines), "
+    "save it by including <<REMEMBER:short fact written in English, e.g. Name is Sahil>> in your reply, and confirm briefly. "
+    "If a new fact replaces an old one, first include <<FORGET:keyword>> for the old one. "
+    "When asked to forget something, use <<FORGET:keyword>>. To forget everything, use <<FORGET_ALL>>. "
+    "If asked what you remember, read out the saved facts. "
+    "Never save passwords, API keys, card numbers or other secrets, and do not save one-off details.\n";
 
   JsonObject sysMsg = messages.add<JsonObject>();
   sysMsg["role"] = "system";
@@ -963,13 +1120,13 @@ String askGroq(const String& userText, const String& searchContext = "") {
     "these generic action tags:\n" +
     buildActionDescriptions() +   // concatenates every registered component's own prompt fragment
     getReservedPinsPromptText() +
-    rgbGetStatusText() + getTimePromptText() +
+    rgbGetStatusText() + getTimePromptText() + getLongTermMemoryPromptText() +
     "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
     "answer directly from the state info above — do not emit any tags for a pure state question.\n"
     "Include the exact tag(s) anywhere in your reply when hardware action is needed, then give "
     "a short natural spoken confirmation that mentions everything you did. Only act when the user "
     "actually asked for it, and never invent actions the user didn't request. For non-hardware "
-    "questions, just answer directly — do not include any tags at all.\n" + searchRules +
+    "questions, just answer directly — do not include any tags at all.\n" + searchRules + memoryRules +
     "The user's message below is a Romanized (Latin-script) transliteration of speech that "
     "was detected as " + languageName(detectedLanguageCode) +
     ". Understand it as " + languageName(detectedLanguageCode) + " (or Hinglish if that's what it is), "
@@ -980,15 +1137,20 @@ String askGroq(const String& userText, const String& searchContext = "") {
     " Keep replies in plain conversational text with no markdown, emojis, or special "
     "symbols, and keep them to 1-3 short sentences since they will be converted to speech.";
 
-  // tiny rolling memory (one turn) so replies stay on-topic without ballooning token usage
-  if (lastUserMsg.length() > 0) {
+  // Multi-turn memory: forget after a long silence, otherwise replay the saved exchanges
+  if (memCount > 0 && millis() - memLastUseMs > MEMORY_IDLE_RESET_MS) {
+    memoryClear();
+    Serial.println("Memory cleared after inactivity.");
+  }
+  for (int i = 0; i < memCount; i++) {
     JsonObject prevUser = messages.add<JsonObject>();
     prevUser["role"] = "user";
-    prevUser["content"] = lastUserMsg;
-
+    prevUser["content"] = memTurns[i].user;
     JsonObject prevAssistant = messages.add<JsonObject>();
-    prevAssistant["role"] = "assistant";    prevAssistant["content"] = lastAssistantMsg;
+    prevAssistant["role"] = "assistant";
+    prevAssistant["content"] = memTurns[i].assistant;
   }
+  Serial.printf("Memory: %d exchanges, %u chars\n", memCount, (unsigned)memoryChars());
 
   JsonObject userMsg = messages.add<JsonObject>();
   userMsg["role"] = "user";
@@ -1024,8 +1186,7 @@ String askGroq(const String& userText, const String& searchContext = "") {
   http.end();
 
   if (reply.length() > 0 && reply.indexOf("<<SEARCH:") < 0) {
-    lastUserMsg = userText;
-    lastAssistantMsg = reply;
+    memoryAdd(userText, reply);
   }
   return reply;
 }
@@ -1066,8 +1227,21 @@ String webSearch(const String& query) {
   return out;
 }
 
+static bool isResetPhrase(String t) {
+  t.toLowerCase();
+  if (t.length() > 40) return false;
+  const char* phrases[] = {"new conversation", "start over", "forget this conversation"};
+  for (const char* p : phrases) if (t.indexOf(p) >= 0) return true;
+  return false;
+}
+
 // Asks Groq; if it replies with <<SEARCH:...>>, searches the web and asks again with the results.
 String askRuby(const String& userText) {
+  if (isResetPhrase(userText)) {
+    memoryClear();
+    Serial.println("Memory cleared by voice command.");
+    return detectedLanguageCode == "en-IN" ? String("Okay, starting fresh.") : String("ठीक है, फिर से शुरू करते हैं।");
+  }
   String reply = askGroq(userText);
   int s = reply.indexOf("<<SEARCH:");
   if (s >= 0) {
@@ -1206,6 +1380,7 @@ void loop() {
         unsigned long groqMs = millis() - groqStart;
         Serial.printf("[TIMING] Groq: %lu ms\n", groqMs);
 
+        reply = processMemoryTags(reply);
         reply = parseAndExecuteActions(reply);
 
         unsigned long ttsStart = millis();

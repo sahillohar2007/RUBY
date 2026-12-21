@@ -39,7 +39,7 @@ The successful validation build used:
 pio run -e esp32-s3-psram
 ```
 
-The resulting firmware compiled successfully with approximately 30% of the available application flash and 16% of internal SRAM used. These figures are compile-time image statistics; they do not replace runtime validation on the actual board and peripherals.
+The resulting firmware compiled successfully with approximately 50% of the available application flash and 21% of internal SRAM used. These figures are compile-time image statistics; they do not replace runtime validation on the actual board and peripherals.
 
 ## Refactoring changes
 
@@ -51,6 +51,23 @@ The GPIO PWM and tone implementation now uses the legacy ESP32 LEDC channel API 
 
 The original component separation is preserved: hardware registration, GPIO dispatch, RGB state, servo control, OLED control, blink scheduling, color sequencing, and motor math remain isolated in their respective modules. The two FreeRTOS visual-effect tasks remain pinned to Core 0, while the voice/network loop stays in the main Arduino task.
 
+## Conversation memory
+
+Ruby has two separate kinds of memory:
+
+| Memory | Storage | Lifetime | Limit |
+|---|---|---|---|
+| Short-term context | RAM (`memTurns`) | Until reset or 5 minutes of silence | Last 6 question/answer pairs, 2000 characters total |
+| Long-term facts | LittleFS file `/memory.json` | Survives reboots | 30 facts, 120 characters each |
+
+Short-term memory replays the most recent exchanges with each Groq request so follow-up questions stay on topic. It is cleared automatically after five minutes of inactivity, and the system prompt tells the model that older messages are context only, so it must not repeat old hardware action tags unless the latest user message asks again.
+
+Long-term memory stores short personal facts such as a name, preferences, or daily routine. The model saves them by emitting `<<REMEMBER:short fact>>` in its reply; Ruby writes the file, strips the tag before speech and hardware dispatch, and confirms the change briefly. Other tags such as `<<GPIO:...>>` are left untouched. You can also say things like "remember that I like tea", "forget that", or "forget everything" — these produce `<<FORGET:keyword>>` and `<<FORGET_ALL>>` tags internally. Asked "what do you remember?", Ruby reads the saved facts aloud. The prompt forbids saving passwords, API keys, card numbers, or other secrets.
+
+Short-term resets are only triggered by "new conversation", "start over", or "forget this conversation". The other forget wordings are deliberately handled by long-term memory instead.
+
+On first boot, `LittleFS.begin(true)` formats the filesystem if it cannot be mounted; saved facts will be empty until Ruby stores one. Serial output reports how many facts were loaded at startup and whenever memory is updated.
+
 ## Important runtime checks
 
-Before flashing, verify that the physical board really has PSRAM and that the selected board definition matches its flash/PSRAM wiring. Verify the listed GPIO assignments against the assembled hardware, especially GPIO 9, GPIO 48, and the I2S pins. The firmware still uses the legacy `driver/i2s.h` API and should therefore be tested on the selected Arduino-ESP32 version with the actual microphone and amplifier connected.
+Before flashing, verify that the physical board really has PSRAM and that the selected board definition matches its flash/PSRAM wiring. Verify the listed GPIO assignments against the assembled hardware, especially GPIO 9, GPIO 48, and the I2S pins. Check that the partition table includes a LittleFS partition so long-term facts can be saved; if the mount fails, `ltmLoad()` logs the problem and the device continues without saved facts. The firmware still uses the legacy `driver/i2s.h` API and should therefore be tested on the selected Arduino-ESP32 version with the actual microphone and amplifier connected.
