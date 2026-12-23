@@ -43,8 +43,11 @@
 #include "freertos/ringbuf.h"
 #include "secrets.h"
 #include "hardware_registry.h"
+#include "proactive.h"
+#include "remote_devices.h"
+#include "scenes.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
-#include <loharsahil-project-1_inferencing.h>
+#include <lordSahil-project-1_inferencing.h>
 #include <time.h>
 // WavStreamPlayer receives de-chunked Sarvam WAV bytes, validates the WAV
 // header, and places converted stereo PCM into a FreeRTOS byte ring buffer.
@@ -444,7 +447,7 @@ static inline void setListeningLed(bool on) { digitalWrite(LISTEN_LED_PIN, on ? 
 
 // ---------------- Wake word ("Hey Ruby") + command capture settings ----------------
 #define WAKE_WORD_ENABLED     1       // set to 0 to go back to button-only
-#define WAKE_LABEL            "hey_ruby"
+#define WAKE_LABEL            "ruby"
 #define WAKE_THRESHOLD        0.10f   // raise if it false-triggers, lower if it misses you
 #define WAKE_HITS_REQUIRED    1       // consecutive 250 ms slices above threshold
 #define WAKE_SAMPLE_SHIFT     14      // same 32->16 bit shift as recordWhileHeld()
@@ -456,7 +459,7 @@ static inline void setListeningLed(bool on) { digitalWrite(LISTEN_LED_PIN, on ? 
 #define VAD_NO_SPEECH_TIMEOUT_MS 4000 // give up if nobody speaks after the wake word
 #define VAD_DEBUG               0     // 1 = print levels while recording
 #define FOLLOWUP_ENABLED      1      // 1 = keep listening after Ruby answers, no "Hey Ruby" needed
-#define FOLLOWUP_WINDOW_MS    8000   // how long to wait for you to speak again
+#define FOLLOWUP_WINDOW_MS    15000  // how long to wait for you to speak again
 #define FOLLOWUP_SETTLE_MS    400    // pause after Ruby stops talking so it doesn't hear its own echo
 #define VAD_MIN_SPEECH_MS     200    // ignore noise blips shorter than this
 
@@ -603,7 +606,8 @@ static void ltmLoad();   // defined with the long-term memory helpers below
 
 void setup() {
   Serial.begin(115200);
-  ltmLoad();
+  ltmLoad();          // also mounts LittleFS
+  proactiveBegin();
   delay(1000);
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -617,6 +621,7 @@ void setup() {
   }
 
   setupWiFi();
+  remoteBegin();      // ESP-NOW link to slave boards
   struct tm timeInfo;
   Serial.println(getLocalTime(&timeInfo, 8000) ? "Clock synced." : "Clock not synced yet (will keep trying).");
   setupMic();
@@ -805,6 +810,13 @@ void recordUntilSilence(uint32_t noSpeechTimeoutMs) {
       if (speechStarted) silenceMs += blockMs;
     }
 
+    // Still waiting for speech: keep only the last 0.4 s so waiting never eats the 12 s recording buffer
+    if (!speechStarted && samplesRecorded > SAMPLE_RATE) {
+      size_t keep = SAMPLE_RATE * 4 / 10;
+      memmove(audioBuffer, audioBuffer + samplesRecorded - keep, keep * sizeof(int16_t));
+      samplesRecorded = keep;
+    }
+
     if (speechStarted && silenceMs >= VAD_END_SILENCE_MS) break;
     if (!speechStarted && elapsedMs >= noSpeechTimeoutMs) {
       Serial.println("No speech heard.");
@@ -862,7 +874,13 @@ String sendToSarvamSTT() {
   String modelField =
     "--" + boundary + "\r\n"
     "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
-    "saaras:v3\r\n";
+    "saaras:v4\r\n";
+
+  // Words to favour when recognising speech (saaras:v4 only, max 50). Add names you say often.
+  String keytermsField =
+    "--" + boundary + "\r\n"
+    "Content-Disposition: form-data; name=\"keyterms\"\r\n\r\n"
+    "[\"Ruby\",\"Sahil\",\"OLED\",\"servo\",\"LED\"]\r\n";
 
   // "translit" mode romanizes whatever language was spoken (script conversion, not
   // translation) — this is what makes the Serial transcript print in English script.
@@ -888,7 +906,7 @@ String sendToSarvamSTT() {
   uint8_t wavHeader[44];
   buildWavHeader(wavHeader, pcmBytes, SAMPLE_RATE);
 
-  size_t totalLen = modelField.length() + modeField.length() + langField.length() + fileHeader.length()
+  size_t totalLen = modelField.length() + keytermsField.length() + modeField.length() + langField.length() + fileHeader.length()
                      + sizeof(wavHeader) + pcmBytes + fileFooter.length();
 
   uint8_t* body = (uint8_t*) ps_malloc(totalLen);
@@ -900,6 +918,7 @@ String sendToSarvamSTT() {
 
   size_t offset = 0;
   memcpy(body + offset, modelField.c_str(), modelField.length()); offset += modelField.length();
+  memcpy(body + offset, keytermsField.c_str(), keytermsField.length()); offset += keytermsField.length();
   memcpy(body + offset, modeField.c_str(), modeField.length()); offset += modeField.length();
   memcpy(body + offset, langField.c_str(), langField.length()); offset += langField.length();
   memcpy(body + offset, fileHeader.c_str(), fileHeader.length()); offset += fileHeader.length();
@@ -1054,13 +1073,60 @@ String processMemoryTags(const String& in) {
   return out;
 }
 
+// Optional second Groq key (add `#define GROQ_API_KEY_2 "..."` to secrets.h). Groq's daily request cap
+// is per account, so when the first key runs out Ruby switches to this one for half an hour, then tries the first again.
+#ifndef GROQ_API_KEY_2
+#define GROQ_API_KEY_2 ""
+#endif
+static bool groqUsingBackup = false;
+static unsigned long groqBackupUntilMs = 0;
+static String groqAuthHeader() {
+  if (groqUsingBackup && (long)(millis() - groqBackupUntilMs) > 0) groqUsingBackup = false;
+  return String("Bearer ") + (groqUsingBackup ? GROQ_API_KEY_2 : GROQ_API_KEY);
+}
+static bool groqSwitchKeyIfDailyLimit(const String& body) {
+  if (groqUsingBackup || strlen(GROQ_API_KEY_2) < 10) return false;
+  if (body.indexOf("requests per day") < 0 && body.indexOf("(RPD)") < 0) return false;
+  groqUsingBackup = true;
+  groqBackupUntilMs = millis() + 30UL * 60UL * 1000UL;
+  Serial.println("Groq daily limit reached, switching to the backup key.");
+  return true;
+}
+
+// gpt-oss sometimes wraps a normal answer in a malformed "tool call", and Groq then answers 400
+// tool_use_failed. The intended reply is still inside the error, so pull it back out.
+static String recoverFailedGeneration(const String& errBody) {
+  JsonDocument doc;
+  if (deserializeJson(doc, errBody)) return "";
+  String gen = doc["error"]["failed_generation"] | "";
+  int i = gen.indexOf("\"arguments\":");
+  if (i < 0) return "";
+  gen = gen.substring(i + 12);
+  gen.trim();
+  if (gen.endsWith("}")) gen.remove(gen.length() - 1);
+  gen.trim();
+  if (gen.indexOf("<|") >= 0 || gen.startsWith("{")) return "";   // not a plain reply, give up
+  return gen;
+}
+
+// Ruby's character. Edit this one block to change how she talks everywhere.
+static const String RUBY_PERSONALITY =
+  "PERSONALITY: You are calm, quick and quietly witty, like a sharp butler who is also a good friend. "
+  "Talk like a real person: contractions, natural phrasing, your own opinion when asked, and now and then a brief "
+  "follow-up question. Vary your wording and never repeat the same phrase twice in a row. Never say \"As an AI\" "
+  "or \"How can I help you today\". Use the user's name only occasionally, not in every reply. "
+  "Make a dry, understated joke in roughly one reply out of four, and only when it fits. Keep device commands "
+  "to one short confirmation, usually with no joke. Never joke when the user sounds stressed, sad, unwell or is "
+  "asking something serious. A joke must never change the facts, so always state truthfully what you did or did not do. "
+  "Write humour naturally in the language being spoken, never as a translation of an English joke.\n";
+
 String askGroq(const String& userText, const String& searchContext = "") {
   HTTPClient http;
   // Standard Chat Completions endpoint (NOT /v1/responses). See MODEL NOTE
   // below for why the endpoint choice matters here too.
   http.begin("https://api.groq.com/openai/v1/chat/completions");
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " + String(GROQ_API_KEY));
+  http.addHeader("Authorization", groqAuthHeader());
 
   // MODEL NOTE (fixes the "Tool choice is none, but model called a tool" 400):
   // openai/gpt-oss-20b (and 120b) were removed here. They're trained in
@@ -1111,16 +1177,18 @@ String askGroq(const String& userText, const String& searchContext = "") {
   JsonObject sysMsg = messages.add<JsonObject>();
   sysMsg["role"] = "system";
   sysMsg["content"] =
-    "Your name is Ruby,You are a helpful, general-purpose voice assistant. You can chat, answer questions on any "
+    "Your name is Ruby. You are a general-purpose voice assistant. You can chat, answer questions on any "
     "topic (science, history, general knowledge, advice, etc.), and you ALSO have direct GPIO/servo/OLED "
     "hardware control as an extra ability — hardware control is one thing you can do, not the only "
     "thing you are. Never refuse or deflect a question just because it isn't about hardware; answer "
-    "normally like any knowledgeable assistant would, in your usual 1-3 short spoken sentences.\n"
+    "normally like any knowledgeable assistant would, in your usual 1-3 short spoken sentences.\n" +
+    RUBY_PERSONALITY +
     "When (and only when) the user actually asks for a hardware action, you can control it using "
     "these generic action tags:\n" +
     buildActionDescriptions() +   // concatenates every registered component's own prompt fragment
     getReservedPinsPromptText() +
     rgbGetStatusText() + getTimePromptText() + getLongTermMemoryPromptText() +
+    proactivePromptText() + remotePromptText() + scenesPromptText() +
     "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
     "answer directly from the state info above — do not emit any tags for a pure state question.\n"
     "Include the exact tag(s) anywhere in your reply when hardware action is needed, then give "
@@ -1161,6 +1229,15 @@ String askGroq(const String& userText, const String& searchContext = "") {
 
   Serial.println("Asking Groq...");
   int httpCode = http.POST(reqBody);
+  // Free tier allows 8000 tokens a minute. If we hit it, wait a moment and try again.
+  String body429;
+  for (int retry = 0; retry < 2 && httpCode == 429; retry++) {
+    Serial.println("Groq rate limit reached, retrying...");
+    body429 = http.getString();
+    if (groqSwitchKeyIfDailyLimit(body429)) http.addHeader("Authorization", groqAuthHeader());
+    else delay(2000);
+    httpCode = http.POST(reqBody);
+  }
 
   String reply = "";
   if (httpCode == 200) {
@@ -1181,7 +1258,13 @@ String askGroq(const String& userText, const String& searchContext = "") {
     }
   } else {
     Serial.printf("Groq HTTP error: %d\n", httpCode);
-    Serial.println(http.getString());
+    String errBody = http.getString();
+    if (errBody.length() == 0) errBody = body429;
+    Serial.println(errBody);
+    if (httpCode == 400 && errBody.indexOf("tool_use_failed") >= 0) {
+      reply = recoverFailedGeneration(errBody);
+      if (reply.length()) Serial.println("Groq raw reply (recovered from failed tool call): " + reply);
+    }
   }
   http.end();
 
@@ -1291,9 +1374,13 @@ void speakWithSarvamTTS(const String& text) {
 
   JsonDocument req;
   req["text"] = text;
-  req["model"] = "bulbul:v3";
-  req["target_language_code"] = ttsLanguageCode(detectedLanguageCode);
-  req["speaker"] = "simran";
+  // v4 Flash for Hindi and English; other languages stay on v3. Each model has its own voice names.
+  String ttsLang = ttsLanguageCode(detectedLanguageCode);
+  bool useV4 = (ttsLang == "hi-IN" || ttsLang == "en-IN");
+  req["model"] = useV4 ? "bulbul:v4-flash" : "bulbul:v3";
+  req["target_language_code"] = ttsLang;
+  req["speaker"] = ttsLang == "hi-IN" ? "simran_hi_conversation"
+                 : ttsLang == "en-IN" ? "simran_en_conversation" : "simran";
   req["pace"] = 1;
   req["speech_sample_rate"] = TTS_SAMPLE_RATE;
   req["output_audio_codec"] = "wav";
@@ -1343,8 +1430,64 @@ static bool isEndPhrase(String t) {
   return false;
 }
 
+// Words one proactive message with the LLM. Returns "" if there is nothing to say.
+static String composeProactive(const ProactiveEvent& ev) {
+  HTTPClient http;
+  http.begin("https://api.groq.com/openai/v1/chat/completions");
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", groqAuthHeader());
+
+  JsonDocument req;
+  req["model"] = "openai/gpt-oss-20b";
+  req["reasoning_effort"] = "low";
+  req["max_completion_tokens"] = 300;
+  JsonArray messages = req["messages"].to<JsonArray>();
+  JsonObject sys = messages.add<JsonObject>();
+  sys["role"] = "system";
+  sys["content"] = "You are Ruby, a voice assistant speaking first, unprompted. " + getTimePromptText() +
+                   getLongTermMemoryPromptText() + RUBY_PERSONALITY + "Reply with one short spoken sentence in " +
+                   languageName(detectedLanguageCode) +
+                   ", in its native script, with no tags, markdown or emojis. Vary your wording.";
+  JsonObject user = messages.add<JsonObject>();
+  user["role"] = "user";
+  user["content"] = ev.instruction;
+
+  String body, reply;
+  serializeJson(req, body);
+  int code = http.POST(body);
+  for (int retry = 0; retry < 2 && code == 429; retry++) {
+    String b429 = http.getString();
+    if (groqSwitchKeyIfDailyLimit(b429)) http.addHeader("Authorization", groqAuthHeader());
+    else delay(2000);
+    code = http.POST(body);
+  }
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) reply = doc["choices"][0]["message"]["content"] | "";
+  } else {
+    Serial.printf("Proactive Groq error: %d\n", code);
+  }
+  http.end();
+  reply.trim();
+  if (reply == "NONE") return "";
+  return reply.length() ? reply : ev.fallback;
+}
+
 void loop() {
   bool buttonPressed = (digitalRead(BUTTON_PIN) == LOW);
+
+  // Proactive mode: only while idle, then listen for a reply without "Hey Ruby"
+  ProactiveEvent ev;
+  if (!buttonPressed && !followUpActive && proactiveNext(ev)) {
+    String msg = composeProactive(ev);
+    if (msg.length() > 0) {
+      if (memCount > 0 && millis() - memLastUseMs > MEMORY_IDLE_RESET_MS) memoryClear();
+      memoryAdd("(Ruby spoke first. Reason: " + ev.instruction + ")", msg);   // so "snooze that" makes sense
+      speakWithSarvamTTS(msg);
+      followUpActive = true;
+    }
+    return;
+  }
   bool wakeTriggered = !buttonPressed && !followUpActive && listenForWakeWord();   // blocks ~250 ms while listening
   bool inFollowUp    = !buttonPressed && followUpActive;
 
@@ -1381,6 +1524,9 @@ void loop() {
         Serial.printf("[TIMING] Groq: %lu ms\n", groqMs);
 
         reply = processMemoryTags(reply);
+        reply = proactiveProcessTags(reply);
+        reply = remoteProcessTags(reply);
+        reply = scenesProcessTags(reply);
         reply = parseAndExecuteActions(reply);
 
         unsigned long ttsStart = millis();

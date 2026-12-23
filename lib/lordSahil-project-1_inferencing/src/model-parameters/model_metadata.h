@@ -34,8 +34,9 @@
 
 /**
 * @file
-*  Auto-generated global deployment macros.
-*  model_metadata.h defines if certain functions are enabled or disabled in the whole project.
+*  Auto-generated macros that describe this impulse (input size, labels, inference engine) and
+*  switch parts of the Edge Impulse SDK on or off. Written by the Studio, do not edit by hand.
+*  Macro reference: https://docs.edgeimpulse.com/tools/libraries/sdks/inference/cpp/macros
 */
 
 #include <stdint.h>
@@ -44,6 +45,7 @@
 
 #include "edge-impulse-sdk/classifier/ei_constants.h"
 
+// Inference engines. EI_CLASSIFIER_INFERENCING_ENGINE below is set to one of these.
 #define EI_CLASSIFIER_NONE                       255
 #define EI_CLASSIFIER_UTENSOR                    1
 #define EI_CLASSIFIER_TFLITE                     2
@@ -64,6 +66,7 @@
 #define EI_CLASSIFIER_VLM_CONNECTOR              17
 #define EI_CLASSIFIER_QAIC                       18
 
+// Sensor types. EI_CLASSIFIER_SENSOR below is set to one of these.
 #define EI_CLASSIFIER_SENSOR_UNKNOWN             255
 #define EI_CLASSIFIER_SENSOR_MICROPHONE          1
 #define EI_CLASSIFIER_SENSOR_ACCELEROMETER       2
@@ -72,6 +75,7 @@
 #define EI_CLASSIFIER_SENSOR_ENVIRONMENTAL       5
 #define EI_CLASSIFIER_SENSOR_FUSION              6
 
+// Anomaly block types. EI_CLASSIFIER_HAS_ANOMALY below is set to one of these.
 #define EI_ANOMALY_TYPE_UNKNOWN                  0
 #define EI_ANOMALY_TYPE_KMEANS                   1
 #define EI_ANOMALY_TYPE_GMM                      2
@@ -80,39 +84,61 @@
 #define EI_ANOMALY_TYPE_CUSTOM                   5
 #define EI_ANOMALY_TYPE_VISUAL_CUSTOM            6
 
+// Tensor data types, used by the EI_CLASSIFIER_TFLITE_*_DATATYPE macros below.
 // These must match the enum values in TensorFlow Lite's "TfLiteType"
 #define EI_CLASSIFIER_DATATYPE_FLOAT32           1
 #define EI_CLASSIFIER_DATATYPE_UINT8             3
 #define EI_CLASSIFIER_DATATYPE_INT8              9
 
-#define EI_CLASSIFIER_PROJECT_ID                 1190993
-#define EI_CLASSIFIER_PROJECT_OWNER              "loharsahil"
-#define EI_CLASSIFIER_PROJECT_NAME               "loharsahil-project-1"
+// The Studio project, impulse and deployment version this library was generated from.
+#define EI_CLASSIFIER_PROJECT_ID                 1199383
+#define EI_CLASSIFIER_PROJECT_OWNER              "lordSahil"
+#define EI_CLASSIFIER_PROJECT_NAME               "lordSahil-project-1"
 #define EI_CLASSIFIER_PROJECT_DEPLOY_VERSION     2
+// How many values the ML model expects, i.e. what the preprocessing (DSP) block outputs.
 #define EI_CLASSIFIER_NN_INPUT_FRAME_SIZE        3960
-#define EI_CLASSIFIER_RAW_SAMPLE_COUNT           16000 // note a sample is 1 value from EVERY channel
-#define EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME      1 // aka total number of input axes/channels
+// Sample frames per inference (window size * frequency). For images: width * height.
+// Note a sample is 1 value from EVERY channel.
+#define EI_CLASSIFIER_RAW_SAMPLE_COUNT           16000
+// Values in one sample frame, e.g. 3 for a 3-axis accelerometer. Aka the number of axes.
+#define EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME      1
+// Total number of values to pass into the signal you hand to run_classifier().
 #define EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE       (EI_CLASSIFIER_RAW_SAMPLE_COUNT * EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME)
+// Size images are resized to before inference. Both are 0 for non-image data.
 #define EI_CLASSIFIER_INPUT_WIDTH                0
 #define EI_CLASSIFIER_INPUT_HEIGHT               0
+// How images are resized to that size: squash, or fit the shortest or longest axis.
 #define EI_CLASSIFIER_RESIZE_MODE                EI_CLASSIFIER_RESIZE_NONE
+// Image frames per inference: 1 for image models, 0 for non-image data.
 #define EI_CLASSIFIER_INPUT_FRAMES               0
+// Milliseconds between two samples (1000 / frequency). 1 for image data.
 #define EI_CLASSIFIER_INTERVAL_MS                0.0625
+// How many values the ML model returns.
 #define EI_CLASSIFIER_NN_OUTPUT_COUNT            3
+// How many classes the model can predict, see ei_classifier_inferencing_categories[].
 #define EI_CLASSIFIER_LABEL_COUNT                3
+// 1 when every model reads one input block, so the SDK can skip combining features.
 #define EI_CLASSIFIER_SINGLE_FEATURE_INPUT       1
+// Rate the sensor should be sampled at, in Hz. 0 for image data.
 #define EI_CLASSIFIER_FREQUENCY                  16000
+// Sensor this impulse was trained on, one of the EI_CLASSIFIER_SENSOR_* values above.
 #define EI_CLASSIFIER_SENSOR                     EI_CLASSIFIER_SENSOR_MICROPHONE
+// The axes the impulse expects, in the order it expects them.
 #define EI_CLASSIFIER_FUSION_AXES_STRING         "audio"
+// Anomaly block in this impulse, one of the EI_ANOMALY_TYPE_* values above.
 #define EI_CLASSIFIER_HAS_ANOMALY                EI_ANOMALY_TYPE_UNKNOWN
 
+// Data types of the model's input and output tensors.
 #define EI_CLASSIFIER_TFLITE_INPUT_DATATYPE      EI_CLASSIFIER_DATATYPE_INT8
 #define EI_CLASSIFIER_TFLITE_OUTPUT_DATATYPE     EI_CLASSIFIER_DATATYPE_INT8
 
-#define EI_CLASSIFIER_THRESHOLD                  0.6
+// Minimum confidence for a classification result, as set on the learn block.
+#define EI_CLASSIFIER_THRESHOLD                  0.01
+// Not an object detection impulse, so there are no bounding boxes to decode.
 #define EI_CLASSIFIER_TFLITE_OUTPUT_DATA_TENSOR    0
 #define EI_CLASSIFIER_OBJECT_DETECTION_LAST_LAYER  EI_CLASSIFIER_LAST_LAYER_UNKNOWN
 
+// Only the FFT sizes the DSP blocks actually use are compiled in, to save flash.
 #define EI_CLASSIFIER_HAS_FFT_INFO               1
 #define EI_CLASSIFIER_LOAD_FFT_32                0
 #define EI_CLASSIFIER_LOAD_FFT_64                0
@@ -124,34 +150,56 @@
 #define EI_CLASSIFIER_LOAD_FFT_4096              0
 #define EI_CLASSIFIER_NON_STANDARD_FFT_SIZES     0
 
+// The DSP block configuration is generated into model_variables.h.
 #define EI_DSP_PARAMS_GENERATED                  1
 
+// Which engine runs the model, one of the EI_CLASSIFIER_* engines above.
 #define EI_CLASSIFIER_INFERENCING_ENGINE            EI_CLASSIFIER_TFLITE
+// 1 when the model was compiled by the EON Compiler instead of being interpreted.
 #define EI_CLASSIFIER_COMPILED                      1
+// 1 when only the operators this model needs are compiled in, instead of all of them.
 #define EI_CLASSIFIER_HAS_TFLITE_OPS_RESOLVER       0
+// 1 when the model is quantized (int8), 0 when it runs in float32.
 #define EI_CLASSIFIER_QUANTIZATION_ENABLED          1
+// 1 when the impulse has a visual anomaly detection block.
 #define EI_CLASSIFIER_HAS_VISUAL_ANOMALY            0
+// 1 when model_variables.h is part of this library.
 #define EI_CLASSIFIER_HAS_MODEL_VARIABLES           1
+// 1 when features are normalized before inference.
 #define EI_CLASSIFIER_HAS_DATA_NORMALIZATION        0
+// 1 when performance calibration post-processing is compiled in.
 #define EI_CLASSIFIER_CALIBRATION_ENABLED           0
+// 1 when detected objects are tracked across frames, so each object gets an ID.
 #define EI_CLASSIFIER_OBJECT_TRACKING_ENABLED       0
+// 1 when object tracking uses the SORT algorithm.
 #define EI_CLASSIFIER_OBJECT_TRACKING_SORT_ENABLED  0
+// Bytes of RAM the largest model needs to run (the tensor arena).
 #define EI_CLASSIFIER_TFLITE_LARGEST_ARENA_SIZE     162284
+// 1 when pixel values need scaling that differs from the default 0..1.
 #define EI_CLASSIFIER_LOAD_IMAGE_SCALING            0
+// Smallest integer type that can index every axis, to keep the DSP tables small.
 #define EI_CLASSIFIER_DSP_AXES_INDEX_TYPE           uint8_t
+// 1 when the heart rate / HRV blocks are compiled in.
 #define EI_CLASSIFIER_HR_ENABLED                    0
+// 1 when the EEG blocks are compiled in.
 #define EI_CLASSIFIER_EEG_ENABLED                   0
+// 1 when the impulse returns bounding boxes rather than a list of class scores.
 #define EI_CLASSIFIER_OBJECT_DETECTION              0
+// 1 when raw output tensors are returned as-is, without post-processing.
 #define EI_CLASSIFIER_FREEFORM_OUTPUT               0
+// Which anomaly implementation to compile in, matching EI_CLASSIFIER_HAS_ANOMALY above.
 #define EI_CLASSIFIER_HAS_ANOMALY_KMEANS            0
 #define EI_CLASSIFIER_HAS_ANOMALY_GMM               0
 #define EI_CLASSIFIER_HAS_ANOMALY_VISUAL_GMM        0
 #define EI_CLASSIFIER_HAS_ANOMALY_VISUAL_PATCHCORE  0
 #define EI_CLASSIFIER_HAS_ANOMALY_VISUAL_CUSTOM     0
 #define EI_CLASSIFIER_HAS_ANOMALY_CUSTOM            0
+// 1 when the anomaly model parameters (anomaly_metadata.h) are included.
 #define EI_CLASSIFIER_LOAD_ANOMALY_H                0
+// 1 when a softmax has to be applied to the model output before reading scores.
 #define EI_CLASSIFIER_LOAD_CLASSIFICATION_SOFTMAX   0
 
+// Bounding box decoders to compile in, one per object detection model family.
 #define EI_HAS_SSD                                  0
 #define EI_HAS_FOMO                                 0
 #define EI_HAS_YOLOV5                               0
@@ -168,15 +216,19 @@
 #define EI_HAS_PADDLEOCR_DETECTOR                   0
 #define EI_HAS_QC_YOLOX                             0
 
+// How many slices make up one window in run_classifier_continuous(). Define this yourself,
+// before including the SDK, to run inference more or less often.
 #ifndef EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW
 #define EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW    4
 #endif // EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW
 
+// Samples in one slice, i.e. how much data to pass to run_classifier_continuous() per call.
 #define EI_CLASSIFIER_SLICE_SIZE                 (EI_CLASSIFIER_RAW_SAMPLE_COUNT / EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW)
 
+// Studio version that generated this library.
 #define EI_STUDIO_VERSION_MAJOR             1
 #define EI_STUDIO_VERSION_MINOR             98
-#define EI_STUDIO_VERSION_PATCH             16
+#define EI_STUDIO_VERSION_PATCH             24
 
 #if ((EI_CLASSIFIER_INFERENCING_ENGINE == EI_CLASSIFIER_TFLITE) ||      (EI_CLASSIFIER_INFERENCING_ENGINE == EI_CLASSIFIER_DRPAI)) &&      EI_CLASSIFIER_USE_FULL_TFLITE == 1
 

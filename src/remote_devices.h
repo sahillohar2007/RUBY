@@ -1,0 +1,9 @@
+// Devices controlled by other ESP32 boards over ESP-NOW.
+// To add one, add a line to the table in remote_devices.cpp.
+#pragma once
+#include <Arduino.h>
+
+void remoteBegin();                           // call after Wi-Fi has connected
+String remoteProcessTags(const String& in);   // runs <<REMOTE:name|on/off>> tags
+String remoteAllOff();                        // switches every remote device off; returns "" or the name that failed
+String remotePromptText();                    // tells the LLM what exists
