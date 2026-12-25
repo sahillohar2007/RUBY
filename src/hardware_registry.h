@@ -65,6 +65,11 @@ bool isPinReserved(int pin);
 // touching a pin, so a servo channel can't be silently repurposed mid-motion.
 bool isPinBlocked(int pin);
 
+// Returns the first reserved pin number mentioned as "pin N" / "gpio N" (or a bare
+// reserved number in a GPIO context), or -1 if none. Used to give an honest refusal
+// instead of hallucinating control of a reserved pin.
+int findReservedPinMention(const String& text);
+
 String getReservedPinsPromptText();
 
 // ----------------------------------------------------------------------------

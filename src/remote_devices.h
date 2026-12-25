@@ -5,5 +5,6 @@
 
 void remoteBegin();                           // call after Wi-Fi has connected
 String remoteProcessTags(const String& in);   // runs <<REMOTE:name|on/off>> tags
+bool remoteSet(const String& name, bool on, String& detail);   // switch one device, explains any failure
 String remoteAllOff();                        // switches every remote device off; returns "" or the name that failed
 String remotePromptText();                    // tells the LLM what exists

@@ -18,6 +18,8 @@ static unsigned long lastSpokeMs = 0, lastCheckMs = 0;
 
 static bool clockOk(time_t now) { return now > 1700000000; }
 
+int proactiveWakeMinute() { return wakeMin; }
+
 static void save() {
   JsonDocument doc;
   JsonArray arr = doc["r"].to<JsonArray>();

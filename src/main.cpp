@@ -46,9 +46,21 @@
 #include "proactive.h"
 #include "remote_devices.h"
 #include "scenes.h"
+#include "agent.h"
+#include "agent_tasks.h"
+#include "groq_client.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
 #include <lordSahil-project-1_inferencing.h>
 #include <time.h>
+// Phase 5 (speed + barge-in) switches:
+#define STT_GROQ_FIRST        1       // Groq whisper-large-v3-turbo first, Sarvam fallback
+#define BARGE_IN_ENABLED      1       // button or deliberate "Hey Ruby" cuts off playback
+#define BARGE_IN_THRESHOLD    0.30f   // stricter than idle wake word so her own voice won't interrupt
+#define BARGE_IN_HITS         2       // consecutive 250 ms slices above threshold
+
+// Set when the user interrupts Ruby mid-sentence; checked by WavStreamPlayer.
+static volatile bool gTtsAbort = false;
+
 // WavStreamPlayer receives de-chunked Sarvam WAV bytes, validates the WAV
 // header, and places converted stereo PCM into a FreeRTOS byte ring buffer.
 // A separate task drains that ring buffer into I2S. This keeps network reads
@@ -102,6 +114,7 @@ public:
   size_t write(uint8_t b) override { return write(&b, 1); }
 
   size_t write(const uint8_t* data, size_t size) override {
+    if (gTtsAbort) aborted = true;
     if (aborted || size == 0) return aborted ? 0 : size;
     size_t offset = 0;
     if (!headerDone) {
@@ -272,6 +285,7 @@ public:
     static const int16_t kSilenceChunk[IO_CHUNK * 2] = {0};
 
     while (true) {
+      if (gTtsAbort) aborted = true;
       // Don't start draining until a cushion is buffered (or the producer
       // already finished, e.g. very short clips) — avoids an underrun right
       // at the start of playback before the ring has filled at all.
@@ -505,6 +519,7 @@ static void memoryAdd(const String& user, const String& assistant) {
 }
 
 String detectedLanguageCode = "hi-IN";   // updated after each STT call
+static bool sttUseGroq = STT_GROQ_FIRST; // toggled by voice ("switch to sarvam stt" / "switch to fast stt")
 
 // Maps a BCP-47 code to a human-readable name for the LLM prompt.
 String languageName(const String& code) {
@@ -608,6 +623,7 @@ void setup() {
   Serial.begin(115200);
   ltmLoad();          // also mounts LittleFS
   proactiveBegin();
+  agentTasksBegin();  // restore persisted goal state
   delay(1000);
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -713,39 +729,43 @@ void resumeWakeWordListening() {
   wakeWarmup = EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW;
 }
 
-// Returns true once per detected "Hey Ruby". Blocks ~250 ms (one slice).
-bool listenForWakeWord() {
-#if !WAKE_WORD_ENABLED
-  delay(20);
-  return false;
-#else
-  if (wakeLabelIdx < 0) {
-    for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
-      if (strcmp(ei_classifier_inferencing_categories[i], WAKE_LABEL) == 0) { wakeLabelIdx = (int)i; break; }
-    }
-    if (wakeLabelIdx < 0) {
-      Serial.println("Wake word label \"" WAKE_LABEL "\" not found in model — check WAKE_LABEL.");
-      delay(1000);
-      return false;
-    }
+static bool ensureWakeLabel() {
+  if (wakeLabelIdx >= 0) return true;
+  for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+    if (strcmp(ei_classifier_inferencing_categories[i], WAKE_LABEL) == 0) { wakeLabelIdx = (int)i; return true; }
   }
+  Serial.println("Wake word label \"" WAKE_LABEL "\" not found in model — check WAKE_LABEL.");
+  return false;
+}
 
-  if (!readWakeSlice()) return false;
-
+// Runs one 250 ms slice of keyword spotting; shared by idle wake detection and
+// barge-in detection (which uses a stricter threshold).
+static bool wakeScoreOnce(float& scoreOut) {
+  if (!ensureWakeLabel() || !readWakeSlice()) return false;
   signal_t sig;
   sig.total_length = EI_CLASSIFIER_SLICE_SIZE;
   sig.get_data = &wakeGetData;
-
   ei_impulse_result_t res = {};
   EI_IMPULSE_ERROR err = run_classifier_continuous(&sig, &res, false);
   if (err != EI_IMPULSE_OK) {
     Serial.printf("Wake word inference failed (%d)\n", (int)err);
     return false;
   }
+  scoreOut = res.classification[wakeLabelIdx].value;
+  return true;
+}
+
+// Returns true once per detected "Hey Ruby". Blocks ~250 ms (one slice).
+bool listenForWakeWord() {
+#if !WAKE_WORD_ENABLED
+  delay(20);
+  return false;
+#else
+  float score = 0;
+  if (!wakeScoreOnce(score)) return false;
 
   if (wakeWarmup > 0) { wakeWarmup--; return false; }
 
-  float score = res.classification[wakeLabelIdx].value;
 #if WAKE_DEBUG_SCORES
   Serial.printf("[wake] %s=%.2f\n", WAKE_LABEL, score);
 #endif
@@ -756,6 +776,26 @@ bool listenForWakeWord() {
     Serial.printf("*** Wake word detected (score %.2f) ***\n", score);
     return true;
   }
+  return false;
+#endif
+}
+
+// Barge-in uses a higher threshold and two consecutive hits so Ruby's own
+// voice (and ordinary room noise) cannot cut her off mid-sentence.
+static int bargeHits = 0;
+static bool listenForBargeIn() {
+#if !BARGE_IN_ENABLED
+  return false;
+#else
+  float score = 0;
+  if (!wakeScoreOnce(score)) return false;
+  if (score >= BARGE_IN_THRESHOLD) {
+    if (++bargeHits >= BARGE_IN_HITS) {
+      bargeHits = 0;
+      Serial.printf("*** Barge-in detected (score %.2f) ***\n", score);
+      return true;
+    }
+  } else bargeHits = 0;
   return false;
 #endif
 }
@@ -856,75 +896,104 @@ void buildWavHeader(uint8_t* header, uint32_t pcmDataSize, uint32_t sampleRate) 
 }
 
 // ============================================================================
-// STEP 1: Sarvam STT — audioBuffer/samplesRecorded -> transcript
+// STEP 1: Speech-to-text — Groq Whisper turbo (fast English) with Sarvam fallback
 // ============================================================================
 
-String sendToSarvamSTT() {
-  if (samplesRecorded == 0) return "";
-
+// Builds a PSRAM multipart body containing the recorded WAV plus `fields`.
+static uint8_t* buildWavUpload(const char* boundary, const String& fields, size_t& totalLen) {
   uint32_t pcmBytes = samplesRecorded * sizeof(int16_t);
+  String fileHeader =
+    "--" + String(boundary) + "\r\n"
+    "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+    "Content-Type: audio/wav\r\n\r\n";
+  String fileFooter = "\r\n--" + String(boundary) + "--\r\n";
+  uint8_t wavHeader[44];
+  buildWavHeader(wavHeader, pcmBytes, SAMPLE_RATE);
+
+  totalLen = fields.length() + fileHeader.length() + sizeof(wavHeader) + pcmBytes + fileFooter.length();
+  uint8_t* body = (uint8_t*)ps_malloc(totalLen);
+  if (!body) { Serial.println("Failed to allocate STT body buffer!"); return nullptr; }
+
+  size_t offset = 0;
+  memcpy(body + offset, fields.c_str(), fields.length()); offset += fields.length();
+  memcpy(body + offset, fileHeader.c_str(), fileHeader.length()); offset += fileHeader.length();
+  memcpy(body + offset, wavHeader, sizeof(wavHeader)); offset += sizeof(wavHeader);
+  memcpy(body + offset, audioBuffer, pcmBytes); offset += pcmBytes;
+  memcpy(body + offset, fileFooter.c_str(), fileFooter.length());
+  return body;
+}
+
+static String sendToGroqSTT() {
+  if (samplesRecorded == 0) return "";
+  HTTPClient http;
+  http.begin("https://api.groq.com/openai/v1/audio/transcriptions");
+  http.addHeader("Authorization", String("Bearer ") + GROQ_API_KEY);
+  const char* boundary = "----ESP32Boundary7d81f2";
+  http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+
+  String fields =
+    "--" + String(boundary) + "\r\n"
+    "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
+    "whisper-large-v3-turbo\r\n"
+    "--" + boundary + "\r\n"
+    "Content-Disposition: form-data; name=\"response_format\"\r\n\r\n"
+    "json\r\n";
+  size_t totalLen = 0;
+  uint8_t* body = buildWavUpload(boundary, fields, totalLen);
+  if (!body) { http.end(); return ""; }
+
+  Serial.println("Sending to Groq Whisper STT...");
+  int httpCode = http.POST(body, totalLen);
+  free(body);
+
+  String transcript = "";
+  if (httpCode == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      transcript = doc["text"] | "";
+      transcript.trim();
+      detectedLanguageCode = "en-IN";
+      Serial.println("Transcript (Groq Whisper): " + transcript);
+    } else {
+      Serial.println("Groq STT JSON parse failed.");
+    }
+  } else {
+    Serial.printf("Groq STT HTTP error: %d\n", httpCode);
+    Serial.println(http.getString());
+  }
+  http.end();
+  return transcript;
+}
+
+static String sendToSarvamSTT() {
+  if (samplesRecorded == 0) return "";
 
   HTTPClient http;
   http.begin("https://api.sarvam.ai/speech-to-text");
   http.addHeader("api-subscription-key", SARVAM_API_KEY);
+  const char* boundary = "----ESP32Boundary7d81f2";
+  http.addHeader("Content-Type", String("multipart/form-data; boundary=") + boundary);
 
-  String boundary = "----ESP32Boundary7d81f2";
-  http.addHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
-
-  String modelField =
-    "--" + boundary + "\r\n"
+  // Words to favour when recognising speech (saaras:v4 only, max 50).
+  String fields =
+    "--" + String(boundary) + "\r\n"
     "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
-    "saaras:v4\r\n";
-
-  // Words to favour when recognising speech (saaras:v4 only, max 50). Add names you say often.
-  String keytermsField =
+    "saaras:v4\r\n"
     "--" + boundary + "\r\n"
     "Content-Disposition: form-data; name=\"keyterms\"\r\n\r\n"
-    "[\"Ruby\",\"Sahil\",\"OLED\",\"servo\",\"LED\"]\r\n";
-
-  // "translit" mode romanizes whatever language was spoken (script conversion, not
-  // translation) — this is what makes the Serial transcript print in English script.
-  String modeField =
+    "[\"Ruby\",\"Sahil\",\"OLED\",\"servo\",\"LED\"]\r\n"
     "--" + boundary + "\r\n"
     "Content-Disposition: form-data; name=\"mode\"\r\n\r\n"
-    "translit\r\n";
-
-  // "unknown" lets Sarvam auto-detect English / Hindi / Marathi / Hinglish etc.
-  // The response's language_code field tells us what it actually detected.
-  String langField =
+    "translit\r\n"
     "--" + boundary + "\r\n"
     "Content-Disposition: form-data; name=\"language_code\"\r\n\r\n"
     "unknown\r\n";
 
-  String fileHeader =
-    "--" + boundary + "\r\n"
-    "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
-    "Content-Type: audio/wav\r\n\r\n";
-
-  String fileFooter = "\r\n--" + boundary + "--\r\n";
-
-  uint8_t wavHeader[44];
-  buildWavHeader(wavHeader, pcmBytes, SAMPLE_RATE);
-
-  size_t totalLen = modelField.length() + keytermsField.length() + modeField.length() + langField.length() + fileHeader.length()
-                     + sizeof(wavHeader) + pcmBytes + fileFooter.length();
-
-  uint8_t* body = (uint8_t*) ps_malloc(totalLen);
-  if (!body) {
-    Serial.println("Failed to allocate STT body buffer!");
-    http.end();
-    return "";
-  }
-
-  size_t offset = 0;
-  memcpy(body + offset, modelField.c_str(), modelField.length()); offset += modelField.length();
-  memcpy(body + offset, keytermsField.c_str(), keytermsField.length()); offset += keytermsField.length();
-  memcpy(body + offset, modeField.c_str(), modeField.length()); offset += modeField.length();
-  memcpy(body + offset, langField.c_str(), langField.length()); offset += langField.length();
-  memcpy(body + offset, fileHeader.c_str(), fileHeader.length()); offset += fileHeader.length();
-  memcpy(body + offset, wavHeader, sizeof(wavHeader)); offset += sizeof(wavHeader);
-  memcpy(body + offset, audioBuffer, pcmBytes); offset += pcmBytes;
-  memcpy(body + offset, fileFooter.c_str(), fileFooter.length()); offset += fileFooter.length();
+  size_t totalLen = 0;
+  uint8_t* body = buildWavUpload(boundary, fields, totalLen);
+  if (!body) { http.end(); return ""; }
 
   Serial.println("Sending to Sarvam STT...");
   int httpCode = http.POST(body, totalLen);
@@ -949,6 +1018,15 @@ String sendToSarvamSTT() {
   }
   http.end();
   return transcript;
+}
+
+String sendToSTT() {
+  if (sttUseGroq) {
+    String t = sendToGroqSTT();
+    if (t.length()) return t;
+    Serial.println("Groq STT unavailable; falling back to Sarvam.");
+  }
+  return sendToSarvamSTT();
 }
 
 // ============================================================================
@@ -1073,42 +1151,6 @@ String processMemoryTags(const String& in) {
   return out;
 }
 
-// Optional second Groq key (add `#define GROQ_API_KEY_2 "..."` to secrets.h). Groq's daily request cap
-// is per account, so when the first key runs out Ruby switches to this one for half an hour, then tries the first again.
-#ifndef GROQ_API_KEY_2
-#define GROQ_API_KEY_2 ""
-#endif
-static bool groqUsingBackup = false;
-static unsigned long groqBackupUntilMs = 0;
-static String groqAuthHeader() {
-  if (groqUsingBackup && (long)(millis() - groqBackupUntilMs) > 0) groqUsingBackup = false;
-  return String("Bearer ") + (groqUsingBackup ? GROQ_API_KEY_2 : GROQ_API_KEY);
-}
-static bool groqSwitchKeyIfDailyLimit(const String& body) {
-  if (groqUsingBackup || strlen(GROQ_API_KEY_2) < 10) return false;
-  if (body.indexOf("requests per day") < 0 && body.indexOf("(RPD)") < 0) return false;
-  groqUsingBackup = true;
-  groqBackupUntilMs = millis() + 30UL * 60UL * 1000UL;
-  Serial.println("Groq daily limit reached, switching to the backup key.");
-  return true;
-}
-
-// gpt-oss sometimes wraps a normal answer in a malformed "tool call", and Groq then answers 400
-// tool_use_failed. The intended reply is still inside the error, so pull it back out.
-static String recoverFailedGeneration(const String& errBody) {
-  JsonDocument doc;
-  if (deserializeJson(doc, errBody)) return "";
-  String gen = doc["error"]["failed_generation"] | "";
-  int i = gen.indexOf("\"arguments\":");
-  if (i < 0) return "";
-  gen = gen.substring(i + 12);
-  gen.trim();
-  if (gen.endsWith("}")) gen.remove(gen.length() - 1);
-  gen.trim();
-  if (gen.indexOf("<|") >= 0 || gen.startsWith("{")) return "";   // not a plain reply, give up
-  return gen;
-}
-
 // Ruby's character. Edit this one block to change how she talks everywhere.
 static const String RUBY_PERSONALITY =
   "PERSONALITY: You are calm, quick and quietly witty, like a sharp butler who is also a good friend. "
@@ -1120,51 +1162,52 @@ static const String RUBY_PERSONALITY =
   "asking something serious. A joke must never change the facts, so always state truthfully what you did or did not do. "
   "Write humour naturally in the language being spoken, never as a translation of an English joke.\n";
 
-String askGroq(const String& userText, const String& searchContext = "") {
-  HTTPClient http;
-  // Standard Chat Completions endpoint (NOT /v1/responses). See MODEL NOTE
-  // below for why the endpoint choice matters here too.
-  http.begin("https://api.groq.com/openai/v1/chat/completions");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", groqAuthHeader());
+// Hardware instructions are a big part of the prompt, so only send them when the request looks like a device command.
+static bool looksLikeDeviceRequest(const String& userText) {
+  String t = userText;
+  t.toLowerCase();
+  // Match whole words/phrases so ordinary words containing "pin", "tone" or "light" don't load the hardware prompt.
+  for (int i = 0; i < (int)t.length(); i++) {
+    char c = t[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) t[i] = ' ';
+  }
+  t = " " + t + " ";
+  const char* words[] = {"led", "light", "lamp", "bulb", "fan", "relay", "plug", "socket", "switch", "servo",
+    "oled", "display", "screen", "pin", "gpio", "blink", "flash", "fade", "color", "colour", "red", "green",
+    "blue", "yellow", "white", "orange", "purple", "pink", "cyan", "brightness", "dim", "buzzer", "tone", "beep",
+    "motor", "angle", "degree", "rotate", "turn on", "turn off", "everything", "scene", "sequence",
+    "on kar", "off kar", "chalu", "band kar", "jala", "bujha", "laga"};
+  for (const char* w : words) if (t.indexOf(String(" ") + w + " ") >= 0) return true;
+  return false;
+}
 
-  // MODEL NOTE (fixes the "Tool choice is none, but model called a tool" 400):
-  // openai/gpt-oss-20b (and 120b) were removed here. They're trained in
-  // OpenAI's "Harmony" tool-calling format and carry a strong built-in prior
-  // toward emitting a native tool-call block even when your request defines
-  // zero tools — our structured <<GPIO:...>>/<<SERVO:...>>/<<OLED:...>> tag
-  // syntax reads close enough to a tool schema to trigger it, especially for
-  // multi-action replies. Groq's server then sees tool_choice defaulting to
-  // "none" but a tool call arrived anyway, and rejects the WHOLE response
-  // with a 400 — which is exactly why the servo never moved: askGroq()
-  // returned "", so parseAndExecuteActions() never ran. This is a known,
-  // currently-unresolved issue with gpt-oss on Groq (confirmed on both
-  // /responses and /chat/completions), not a bug in the parsing/servo code.
-  // Llama models don't carry that training prior, so they're used instead.
+// A follow-up like "make it blue" needs the hardware prompt even with no command keyword in the new message.
+static bool hasHardwareTag(const String& s) {
+  return s.indexOf("<<GPIO:") >= 0 || s.indexOf("<<SERVO:") >= 0 || s.indexOf("<<OLED:") >= 0 ||
+         s.indexOf("<<REMOTE:") >= 0 || s.indexOf("<<ALL_OFF>>") >= 0;
+}
+
+String askGroq(const String& userText, const String& searchContext = "", bool forceDevice = false) {
+  // Routing (hardware / search) is decided deterministically in askRuby() — no
+  // extra LLM round-trip for <<DEVICES>> or <<SEARCH:...>>. Chat uses the fast
+  // Converser role; only turns that can emit hardware tags use the Planner role.
+  // Role models, reasoning_effort and failover live in groq_client.cpp.
   JsonDocument req;
-  //req["model"] = "llama-3.1-8b-instant";   // fast + free tier. If it ever drops/merges a
-  req["model"] = "openai/gpt-oss-20b";  
-                                            // multi-action command, try "llama-3.3-70b-versatile"
-                                            // instead — stronger instruction-following, a bit slower.
-  req["temperature"] = 0.7;                // lower temp = more consistent, literal tag formatting
-  req["max_completion_tokens"] = 220;      // room for 2+ tags plus a short spoken confirmation
-
   JsonArray messages = req["messages"].to<JsonArray>();
 
   String searchRules;
   if (searchContext.length() == 0) {
     searchRules =
-      "If the user asks about something current that you cannot know, such as news, weather, sports scores, "
-      "prices or recent events, reply with ONLY <<SEARCH:short query in English>> and nothing else. "
-      "Never guess these. Do not search for the time or date, which you already know.\n";
+      "Never guess news, weather, forecasts, sports scores, prices, or recent events you cannot know for sure; "
+      "say briefly that you couldn't find it. You already know the current date and time from the prompt.\n";
   } else {
     searchRules =
       "Web search results for the user's question are below. Answer from them in 1-3 short spoken sentences, "
-      "without reading URLs or listing sources. If they do not contain the answer, say you could not find it. "
-      "Do not output a SEARCH tag.\n--- RESULTS ---\n" +
+      "without reading URLs or listing sources. If they do not contain the answer, say you could not find it.\n"
+      "--- RESULTS ---\n" +
       (searchContext == "NO_RESULTS" ? String("(none found)") : searchContext) + "\n--- END ---\n";
   }
-  searchRules += "Earlier messages are only context. Never repeat an earlier action tag unless the user asks for it again in the latest message.\n";
+  searchRules += "Earlier messages are only context. Never repeat an earlier action unless the user asks for it again in the latest message.\n";
   String memoryRules =
     "LONG-TERM MEMORY: The saved facts above persist across reboots. Use them naturally, for example the user's name. "
     "When the user asks you to remember something, or states a lasting personal fact (name, preferences, daily schedule, routines), "
@@ -1173,6 +1216,29 @@ String askGroq(const String& userText, const String& searchContext = "") {
     "When asked to forget something, use <<FORGET:keyword>>. To forget everything, use <<FORGET_ALL>>. "
     "If asked what you remember, read out the saved facts. "
     "Never save passwords, API keys, card numbers or other secrets, and do not save one-off details.\n";
+
+  // Multi-turn memory: forget after a long silence before deciding whether this is a hardware follow-up.
+  if (memCount > 0 && millis() - memLastUseMs > MEMORY_IDLE_RESET_MS) {
+    memoryClear();
+    Serial.println("Memory cleared after inactivity.");
+  }
+  bool deviceMode = forceDevice || looksLikeDeviceRequest(userText) ||
+                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant));   // follow-up like "make it blue"
+  String deviceBlock;
+  if (deviceMode) {
+    deviceBlock =
+      "When (and only when) the user actually asks for a hardware action, you can control it using "
+      "these generic action tags:\n" +
+      buildActionDescriptions() + getReservedPinsPromptText() + rgbGetStatusText() +
+      remotePromptText() + scenesPromptText() +
+      "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
+      "answer directly from the state info above — do not emit any tags for a pure state question.\n"
+      "Include the exact tag(s) anywhere in your reply when hardware action is needed, then give "
+      "a short natural spoken confirmation that mentions everything you did. Only act when the user "
+      "actually asked for it, and never invent actions the user didn't request.\n";
+  } else {
+    deviceBlock = "Answer directly in plain conversational text; no action tags are needed for this turn.\n";
+  }
 
   JsonObject sysMsg = messages.add<JsonObject>();
   sysMsg["role"] = "system";
@@ -1183,18 +1249,9 @@ String askGroq(const String& userText, const String& searchContext = "") {
     "thing you are. Never refuse or deflect a question just because it isn't about hardware; answer "
     "normally like any knowledgeable assistant would, in your usual 1-3 short spoken sentences.\n" +
     RUBY_PERSONALITY +
-    "When (and only when) the user actually asks for a hardware action, you can control it using "
-    "these generic action tags:\n" +
-    buildActionDescriptions() +   // concatenates every registered component's own prompt fragment
-    getReservedPinsPromptText() +
-    rgbGetStatusText() + getTimePromptText() + getLongTermMemoryPromptText() +
-    proactivePromptText() + remotePromptText() + scenesPromptText() +
-    "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
-    "answer directly from the state info above — do not emit any tags for a pure state question.\n"
-    "Include the exact tag(s) anywhere in your reply when hardware action is needed, then give "
-    "a short natural spoken confirmation that mentions everything you did. Only act when the user "
-    "actually asked for it, and never invent actions the user didn't request. For non-hardware "
-    "questions, just answer directly — do not include any tags at all.\n" + searchRules + memoryRules +
+    deviceBlock +
+    getTimePromptText() + getLongTermMemoryPromptText() + proactivePromptText() +
+    "For questions that are not about hardware, just answer directly with no hardware tags.\n" + searchRules + memoryRules +
     "The user's message below is a Romanized (Latin-script) transliteration of speech that "
     "was detected as " + languageName(detectedLanguageCode) +
     ". Understand it as " + languageName(detectedLanguageCode) + " (or Hinglish if that's what it is), "
@@ -1205,11 +1262,7 @@ String askGroq(const String& userText, const String& searchContext = "") {
     " Keep replies in plain conversational text with no markdown, emojis, or special "
     "symbols, and keep them to 1-3 short sentences since they will be converted to speech.";
 
-  // Multi-turn memory: forget after a long silence, otherwise replay the saved exchanges
-  if (memCount > 0 && millis() - memLastUseMs > MEMORY_IDLE_RESET_MS) {
-    memoryClear();
-    Serial.println("Memory cleared after inactivity.");
-  }
+  // Multi-turn memory: replay the saved exchanges
   for (int i = 0; i < memCount; i++) {
     JsonObject prevUser = messages.add<JsonObject>();
     prevUser["role"] = "user";
@@ -1224,53 +1277,13 @@ String askGroq(const String& userText, const String& searchContext = "") {
   userMsg["role"] = "user";
   userMsg["content"] = userText;
 
-  String reqBody;
-  serializeJson(req, reqBody);
-
+  LlmRole role = deviceMode ? LlmRole::Planner : LlmRole::Converser;
   Serial.println("Asking Groq...");
-  int httpCode = http.POST(reqBody);
-  // Free tier allows 8000 tokens a minute. If we hit it, wait a moment and try again.
-  String body429;
-  for (int retry = 0; retry < 2 && httpCode == 429; retry++) {
-    Serial.println("Groq rate limit reached, retrying...");
-    body429 = http.getString();
-    if (groqSwitchKeyIfDailyLimit(body429)) http.addHeader("Authorization", groqAuthHeader());
-    else delay(2000);
-    httpCode = http.POST(reqBody);
-  }
+  String reply = llmComplete(role, req, deviceMode ? 220 : 160, 0.7f);
+  // Debug: raw reply (tags still intact) before anything strips/executes them.
+  if (reply.length()) Serial.println("Groq raw reply (before tag stripping): " + reply);
 
-  String reply = "";
-  if (httpCode == 200) {
-    String response = http.getString();
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, response);
-    if (!err) {
-      // Chat Completions shape: doc["choices"][0]["message"]["content"] — much
-      // simpler than the Responses API's nested "output" array we used before.
-      reply = doc["choices"][0]["message"]["content"] | "";
-      reply.trim();
-      // Debug: raw reply (tags still intact) before anything strips/executes
-      // them. If a multi-action request only comes back with one tag, this
-      // line tells you it's a prompt/model issue, not a parsing bug.
-      Serial.println("Groq raw reply (before tag stripping): " + reply);
-    } else {
-      Serial.println("Groq JSON parse failed: " + response);
-    }
-  } else {
-    Serial.printf("Groq HTTP error: %d\n", httpCode);
-    String errBody = http.getString();
-    if (errBody.length() == 0) errBody = body429;
-    Serial.println(errBody);
-    if (httpCode == 400 && errBody.indexOf("tool_use_failed") >= 0) {
-      reply = recoverFailedGeneration(errBody);
-      if (reply.length()) Serial.println("Groq raw reply (recovered from failed tool call): " + reply);
-    }
-  }
-  http.end();
-
-  if (reply.length() > 0 && reply.indexOf("<<SEARCH:") < 0) {
-    memoryAdd(userText, reply);
-  }
+  if (reply.length() > 0) memoryAdd(userText, reply);
   return reply;
 }
 
@@ -1318,33 +1331,148 @@ static bool isResetPhrase(String t) {
   return false;
 }
 
-// Asks Groq; if it replies with <<SEARCH:...>>, searches the web and asks again with the results.
+// One extra model request, used only when an action failed. Returns corrected action tags, or "" to give up.
+static String groqReviewStep(const String& userText, const String& draft, const String& report) {
+  JsonDocument req;
+  JsonArray messages = req["messages"].to<JsonArray>();
+  JsonObject sys = messages.add<JsonObject>();
+  sys["role"] = "system";
+  sys["content"] =
+    String("You are Ruby, a voice assistant. You just tried to carry out an action for the user and at least one step failed. ") +
+    getTimePromptText() +
+    "Decide what to do. If trying again or correcting a mistake could help (for example a wrong device name or an unclear "
+    "time), reply with ONLY the corrected action tag(s) for the failed steps, never the steps that already worked. If it "
+    "cannot be fixed, reply with exactly GIVE_UP. Never claim success. These are the action tags you can use:\n" +
+    remotePromptText() + scenesPromptText() + proactivePromptText();
+  JsonObject user = messages.add<JsonObject>();
+  user["role"] = "user";
+  user["content"] = String("The user said: \"") + userText + "\"\nYou answered: " + draft +
+                    "\nWhat actually happened:\n" + report;
+
+  String reply = llmComplete(LlmRole::Reviewer, req, 160);
+  return reply == "GIVE_UP" ? String("") : reply;
+}
+
+// Fresh-information questions are routed to Tavily before the single LLM call,
+// instead of spending an extra LLM round-trip just to emit a <<SEARCH:>> tag.
+static bool needsWebSearch(const String& text) {
+  String t = text;
+  t.toLowerCase();
+  const char* phrases[] = {"weather", "forecast", "rain", "temperature", "news", "headlines",
+    "score", "who won", "match result", "price", "prices", "how much", "stock",
+    "latest", "current events", "today's", "tomorrow's", "last night", "upcoming"};
+  for (const char* p : phrases) if (t.indexOf(p) >= 0) return true;
+  return false;
+}
+
+static String buildSearchQuery(const String& userText) {
+  String q = userText;
+  q.trim();
+  String low = q;
+  low.toLowerCase();
+  if (low.indexOf("weather") >= 0 || low.indexOf("forecast") >= 0) {
+    for (int i = 0; i < ltmCount; i++) {
+      String f = ltmFacts[i];
+      f.toLowerCase();
+      if (f.indexOf("city") >= 0 || f.indexOf("lives in") >= 0 || f.indexOf("location") >= 0) {
+        int c = ltmFacts[i].indexOf("is ");
+        if (c >= 0) { q += " " + ltmFacts[i].substring(c + 3); break; }
+      }
+    }
+  }
+  return q;
+}
+
+static bool isSttSwitchPhrase(const String& text, bool& useGroq) {
+  String t = text;
+  t.trim();
+  t.toLowerCase();
+  if (t.indexOf("sarvam") >= 0 && (t.indexOf("stt") >= 0 || t.indexOf("switch") >= 0 || t.indexOf("use") >= 0)) {
+    useGroq = false; return true;
+  }
+  if ((t.indexOf("groq") >= 0 || t.indexOf("whisper") >= 0 || t.indexOf("fast") >= 0) &&
+      (t.indexOf("stt") >= 0 || t.indexOf("speech") >= 0 || t.indexOf("switch") >= 0 || t.indexOf("use") >= 0)) {
+    useGroq = true; return true;
+  }
+  return false;
+}
+
 String askRuby(const String& userText) {
+  // Deterministic intents first: no LLM router, so ordinary chat has zero overhead.
+  AgentTaskIntent intent = agentTaskIntent(userText);
+  if (intent == AgentTaskIntent::Stop) {
+    agentTasksClear();
+    memoryClear();
+    Serial.println("Stop command: goals cleared.");
+    return detectedLanguageCode == "en-IN" ? String("Okay, stopping. Starting fresh.") : String("ठीक है, रुक रही हूँ।");
+  }
+  if (intent == AgentTaskIntent::Status) return agentTasksStatusText();
+  if (intent == AgentTaskIntent::Goal)   return agentTasksStart(userText);
+
   if (isResetPhrase(userText)) {
     memoryClear();
     Serial.println("Memory cleared by voice command.");
     return detectedLanguageCode == "en-IN" ? String("Okay, starting fresh.") : String("ठीक है, फिर से शुरू करते हैं।");
   }
-  String reply = askGroq(userText);
-  int s = reply.indexOf("<<SEARCH:");
-  if (s >= 0) {
-    int e = reply.indexOf(">>", s);
-    String query = (e > s) ? reply.substring(s + 9, e) : String("");
-    query.trim();
-    if (query.length() > 0) {
-      Serial.println("Web search: " + query);
-      String results = webSearch(query);
-      reply = askGroq(userText, results.length() > 0 ? results : String("NO_RESULTS"));
-    }
+
+  bool newStt = sttUseGroq;
+  if (isSttSwitchPhrase(userText, newStt)) {
+    sttUseGroq = newStt;
+    Serial.printf("STT provider switched to %s.\n", sttUseGroq ? "Groq Whisper" : "Sarvam");
+    return sttUseGroq ? "Switched to fast English speech recognition."
+                      : "Switched to Sarvam speech recognition.";
   }
-  // Safety: never speak a leftover search tag
+
+  // Decide hardware/search routing in code (one LLM call per turn).
+  bool needDevice = looksLikeDeviceRequest(userText) ||
+                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant));
+  int reservedPinAsked = findReservedPinMention(userText);
+  if (needDevice && reservedPinAsked >= 0) {
+    Serial.printf("[safety] reserved pin %d requested, refusing.\n", reservedPinAsked);
+    return "I can't control pin " + String(reservedPinAsked) + " because it's a reserved pin.";
+  }
+  String searchContext = "";
+  if (!needDevice && needsWebSearch(userText)) {
+    String query = buildSearchQuery(userText);
+    Serial.println("Web search: " + query);
+    String results = webSearch(query);
+    searchContext = results.length() > 0 ? results : String("NO_RESULTS");
+  }
+  Serial.printf("[route] device=%d search=%d\n", needDevice ? 1 : 0, searchContext.length() ? 1 : 0);
+  String reply = askGroq(userText, searchContext, needDevice);
+
+  // Safety: never speak a leftover internal tag (older prompts could emit these).
+  reply.replace("<<DEVICES>>", "");
   int s2 = reply.indexOf("<<SEARCH:");
   if (s2 >= 0) {
     int e2 = reply.indexOf(">>", s2);
     reply = reply.substring(0, s2) + (e2 > s2 ? reply.substring(e2 + 2) : String(""));
-    reply.trim();
-    if (reply.length() == 0) reply = "Sorry, I could not look that up.";
   }
+  reply.trim();
+  if (s2 >= 0 && reply.length() == 0) reply = "Sorry, I could not look that up.";
+
+  // Reject invented tags and reserved-pin targets before execution or speech.
+  String sanitized = agentSanitizeReply(reply);
+  if (needDevice) {
+    int reservedPinClaim = findReservedPinMention(reply);
+    bool hadAllowedTag = sanitized.indexOf("<<GPIO:") >= 0 || sanitized.indexOf("<<SERVO:") >= 0 ||
+                         sanitized.indexOf("<<OLED:") >= 0 || sanitized.indexOf("<<REMOTE:") >= 0 ||
+                         sanitized.indexOf("<<ALL_OFF>>") >= 0;
+    if (reservedPinClaim >= 0 && !hadAllowedTag) {
+      Serial.printf("[safety] blocked hallucinated claim about reserved pin %d.\n", reservedPinClaim);
+      sanitized = "I can't control pin " + String(reservedPinClaim) + " because it's a reserved pin.";
+    }
+  }
+  reply = sanitized;
+
+  // Run the actions now, check what really happened, and let her fix a failed step before she speaks.
+  bool hadFailure = false;
+  if (reply.length() > 0) reply = agentFinish(userText, reply, hadFailure, groqReviewStep);
+  if (hadFailure && memCount > 0 && memTurns[memCount - 1].user == userText)
+    memTurns[memCount - 1].assistant = reply;   // the first draft claimed success, so correct what she remembers
+
+  reply.trim();
+  if (reply.length() == 0) reply = "Sorry, I hit a limit. Please ask again in a moment.";
   return reply;
 }
 
@@ -1353,22 +1481,30 @@ String askRuby(const String& userText) {
 // ============================================================================
 
 // ============================================================================
-// STEP 3: Sarvam TTS — stream WAV bytes directly to the MAX98357A
+// STEP 3: Sarvam TTS — non-blocking streaming playback with barge-in support
 // ============================================================================
-void speakWithSarvamTTS(const String& text) {
-  if (text.length() == 0) return;
+
+static volatile bool ttsActive = false;
+static volatile bool ttsAbort = false;
+static WavStreamPlayer* activeTtsPlayer = nullptr;
+
+bool speechPlaying() { return ttsActive; }
+
+void stopSpeechNow() {
+  ttsAbort = true;
+  gTtsAbort = true;
+  if (activeTtsPlayer) activeTtsPlayer->aborted = true;
+}
+
+// Runs in its own task so loop() can keep watching the mic for barge-in.
+static void speakWithSarvamTTSStream(const String& text) {
+  if (ttsAbort) return;
   HTTPClient http;
   http.begin("https://api.sarvam.ai/text-to-speech/stream");
   http.addHeader("Content-Type", "application/json");
   http.addHeader("api-subscription-key", SARVAM_API_KEY);
   // Sarvam's streaming TTS can pause for several seconds mid-generation on a
-  // longer paragraph. HTTPClient's default read timeout (~5s,
-  // HTTPCLIENT_DEFAULT_TCP_TIMEOUT) is shorter than that pause can be, so a
-  // normal mid-generation gap trips HTTPC_ERROR_READ_TIMEOUT (-11) and
-  // writeToStream() gives up early, truncating the response — this is a
-  // socket-read timeout, NOT a WavStreamPlayer/aborted issue (aborted stays
-  // false; whatever audio did arrive still plays out and finish() reports
-  // "done", which is why this was easy to miss). Give it real headroom.
+  // longer paragraph, so give the socket read real headroom.
   http.setConnectTimeout(10000);
   http.setTimeout(20000);
 
@@ -1391,28 +1527,60 @@ void speakWithSarvamTTS(const String& text) {
   int httpCode = http.POST(reqBody);
   if (httpCode == 200) {
     WavStreamPlayer player(I2S_SPK_PORT, TTS_SAMPLE_RATE);
+    activeTtsPlayer = &player;
     int written = http.writeToStream(&player);
-    if (written < 0) {
-      // HTTPClient-level error (e.g. -11 = HTTPC_ERROR_READ_TIMEOUT, a socket
-      // read stall) — distinct from a short/zero return out of
-      // WavStreamPlayer::write(). Whatever audio had already streamed in
-      // will still play out cleanly below; this just flags it as truncated.
+    if (written < 0 && !ttsAbort) {
       Serial.printf("TTS stream error: %d (%s) - response likely truncated early\n",
                     written, http.errorToString(written).c_str());
     }
-    Serial.printf("TTS stream bytes consumed: %d\n", written);
-    if (player.aborted) {
+    Serial.printf("TTS stream bytes consumed: %d%s\n", written, ttsAbort ? " (barge-in)" : "");
+    if (ttsAbort) {
+      player.aborted = true;
+      Serial.println("TTS interrupted by barge-in.");
+    } else if (player.aborted) {
       Serial.println("TTS streaming aborted; incomplete or unsupported audio was not completed.");
     } else if (!player.headerDone) {
       Serial.println("TTS response ended before a valid WAV data chunk was found.");
     } else if (!player.finish()) {
       Serial.println("TTS playback did not finish cleanly.");
     }
+    activeTtsPlayer = nullptr;
   } else {
     Serial.printf("TTS HTTP error: %d\n", httpCode);
     Serial.println(http.getString());
   }
   http.end();
+}
+
+static void ttsNetTaskThunk(void* arg) {
+  String text = *(String*)arg;
+  delete (String*)arg;
+  speakWithSarvamTTSStream(text);
+  ttsActive = false;
+  vTaskDelete(nullptr);
+}
+
+void speakWithSarvamTTS(const String& text) {
+  if (text.length() == 0) return;
+  if (ttsActive) {
+    stopSpeechNow();
+    unsigned long t0 = millis();
+    while (ttsActive && millis() - t0 < 1500) delay(10);
+  }
+  // Drop any stale mic audio and reset the keyword window before playback, so
+  // barge-in only reacts to a fresh "Hey Ruby" from the user.
+  resumeWakeWordListening();
+  bargeHits = 0;
+  gTtsAbort = false;
+  ttsAbort = false;
+  ttsActive = true;
+  String* heapText = new String(text);
+  if (xTaskCreatePinnedToCore(ttsNetTaskThunk, "tts_net", 8192, heapText, 2, nullptr, 0) != pdPASS) {
+    delete heapText;
+    Serial.println("TTS task creation failed; playing synchronously.");
+    speakWithSarvamTTSStream(text);
+    ttsActive = false;
+  }
 }
 // ============================================================================
 // MAIN LOOP — with per-stage latency timing (STT / Groq / TTS)
@@ -1432,15 +1600,7 @@ static bool isEndPhrase(String t) {
 
 // Words one proactive message with the LLM. Returns "" if there is nothing to say.
 static String composeProactive(const ProactiveEvent& ev) {
-  HTTPClient http;
-  http.begin("https://api.groq.com/openai/v1/chat/completions");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", groqAuthHeader());
-
   JsonDocument req;
-  req["model"] = "openai/gpt-oss-20b";
-  req["reasoning_effort"] = "low";
-  req["max_completion_tokens"] = 300;
   JsonArray messages = req["messages"].to<JsonArray>();
   JsonObject sys = messages.add<JsonObject>();
   sys["role"] = "system";
@@ -1452,29 +1612,40 @@ static String composeProactive(const ProactiveEvent& ev) {
   user["role"] = "user";
   user["content"] = ev.instruction;
 
-  String body, reply;
-  serializeJson(req, body);
-  int code = http.POST(body);
-  for (int retry = 0; retry < 2 && code == 429; retry++) {
-    String b429 = http.getString();
-    if (groqSwitchKeyIfDailyLimit(b429)) http.addHeader("Authorization", groqAuthHeader());
-    else delay(2000);
-    code = http.POST(body);
-  }
-  if (code == 200) {
-    JsonDocument doc;
-    if (!deserializeJson(doc, http.getString())) reply = doc["choices"][0]["message"]["content"] | "";
-  } else {
-    Serial.printf("Proactive Groq error: %d\n", code);
-  }
-  http.end();
-  reply.trim();
+  String reply = llmComplete(LlmRole::Proactive, req, 300);
   if (reply == "NONE") return "";
   return reply.length() ? reply : ev.fallback;
 }
 
 void loop() {
   bool buttonPressed = (digitalRead(BUTTON_PIN) == LOW);
+  bool bargeIn = false;
+
+#if BARGE_IN_ENABLED
+  // While Ruby is speaking, the button or a deliberate "Hey Ruby" cuts her off.
+  if (speechPlaying()) {
+    if (buttonPressed || listenForBargeIn()) {
+      stopSpeechNow();
+      unsigned long t0 = millis();
+      while (speechPlaying() && millis() - t0 < 1200) delay(10);
+      followUpActive = false;
+      bargeIn = true;
+      Serial.println("Barge-in: playback interrupted.");
+    } else {
+      return;   // still speaking; don't run goals, proactive or follow-up listening
+    }
+  }
+#endif
+
+  // Goal-driven tick runs only while idle, before proactive chatter.
+  if (!buttonPressed && !followUpActive) {
+    String tickSpeech;
+    if (agentTick(tickSpeech) && tickSpeech.length() > 0) {
+      speakWithSarvamTTS(tickSpeech);
+      followUpActive = true;   // so "yes" / "no" is heard without the wake word
+      return;
+    }
+  }
 
   // Proactive mode: only while idle, then listen for a reply without "Hey Ruby"
   ProactiveEvent ev;
@@ -1485,10 +1656,10 @@ void loop() {
       memoryAdd("(Ruby spoke first. Reason: " + ev.instruction + ")", msg);   // so "snooze that" makes sense
       speakWithSarvamTTS(msg);
       followUpActive = true;
+      return;
     }
-    return;
   }
-  bool wakeTriggered = !buttonPressed && !followUpActive && listenForWakeWord();   // blocks ~250 ms while listening
+  bool wakeTriggered = !bargeIn && !buttonPressed && !followUpActive && listenForWakeWord();   // blocks ~250 ms while listening
   bool inFollowUp    = !buttonPressed && followUpActive;
 
   if (buttonPressed || wakeTriggered || inFollowUp) {
@@ -1513,7 +1684,7 @@ void loop() {
 
     if (samplesRecorded > SAMPLE_RATE / 4) {   // ignore accidental taps < 0.25s
       unsigned long sttStart = millis();
-      String transcript = sendToSarvamSTT();
+      String transcript = sendToSTT();
       unsigned long sttMs = millis() - sttStart;
       Serial.printf("[TIMING] STT: %lu ms\n", sttMs);
 
@@ -1529,11 +1700,8 @@ void loop() {
         reply = scenesProcessTags(reply);
         reply = parseAndExecuteActions(reply);
 
-        unsigned long ttsStart = millis();
         speakWithSarvamTTS(reply);
-        unsigned long ttsMs = millis() - ttsStart;
-        Serial.printf("[TIMING] TTS (download + playback): %lu ms\n", ttsMs);
-        Serial.printf("[TIMING] Total (STT + Groq + TTS): %lu ms\n", sttMs + groqMs + ttsMs);
+        Serial.printf("[TIMING] Time to speech: %lu ms (playback runs in background)\n", sttMs + groqMs);
 
         answered = true;
         endConversation = isEndPhrase(transcript);

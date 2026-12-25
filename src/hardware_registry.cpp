@@ -36,6 +36,36 @@ bool isPinBlocked(int pin) {
   return isPinReserved(pin) || isServoAttached(pin);
 }
 
+static int parseUintAt(const String& s, int pos, int& endPos) {
+  if (pos < 0 || pos >= (int)s.length() || s[pos] < '0' || s[pos] > '9') { endPos = pos; return -1; }
+  int v = 0;
+  int p = pos;
+  while (p < (int)s.length() && s[p] >= '0' && s[p] <= '9' && (p - pos) < 3) {
+    v = v * 10 + (s[p] - '0');
+    p++;
+  }
+  endPos = p;
+  return v;
+}
+
+int findReservedPinMention(const String& text) {
+  String t = text;
+  t.toLowerCase();
+  for (int i = 0; i < (int)t.length(); i++) {
+    bool isPinWord = (i + 3 <= (int)t.length() && t.substring(i, i + 3) == "pin");
+    bool isGpioWord = (i + 4 <= (int)t.length() && t.substring(i, i + 4) == "gpio");
+    if (!isPinWord && !isGpioWord) continue;
+    int j = i + (isGpioWord ? 4 : 3);
+    while (j < (int)t.length() && (t[j] == ' ' || t[j] == ':' || t[j] == '#' || t[j] == '_')) j++;
+    int end = j;
+    int pin = parseUintAt(t, j, end);
+    if (pin < 0) continue;
+    if (end < (int)t.length() && t[end] >= '0' && t[end] <= '9') continue; // part of larger number
+    if (isPinReserved(pin)) return pin;
+  }
+  return -1;
+}
+
 String getReservedPinsPromptText() {
   String text = "Pins ";
   for (int i = 0; i < RESERVED_PINS_COUNT; i++) {

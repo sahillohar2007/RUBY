@@ -65,6 +65,21 @@ static bool sendCommand(RemoteDevice& d, bool on) {
   return false;
 }
 
+bool remoteSet(const String& name, bool on, String& detail) {
+  String known = "";
+  for (int i = 0; i < DEVICE_COUNT; i++) {
+    known += (i ? ", " : "") + String(devices[i].name);
+    if (!name.equalsIgnoreCase(devices[i].name)) continue;
+    bool ok = sendCommand(devices[i], on);
+    if (ok) detail = "confirmed by the device";
+    else if (devices[i].state >= 0) detail = "the device replied but is still in the opposite state";
+    else detail = "no reply from the device after 3 tries";
+    return ok;
+  }
+  detail = "there is no device called '" + name + "'; known devices: " + known;
+  return false;
+}
+
 String remoteAllOff() {
   String failed = "";
   for (int i = 0; i < DEVICE_COUNT; i++)

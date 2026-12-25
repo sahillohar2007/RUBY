@@ -12,6 +12,13 @@ static String allOff() {
   return remoteAllOff();     // relay and any other remote device
 }
 
+bool scenesAllOff(String& detail) {
+  String failed = allOff();
+  detail = failed.length() ? String("the ") + failed + " did not respond, so it may still be on"
+                           : String("onboard LED and remote devices are off");
+  return failed.length() == 0;
+}
+
 String scenesProcessTags(const String& in) {
   if (in.indexOf("<<ALL_OFF>>") < 0) return in;
   String out = in;

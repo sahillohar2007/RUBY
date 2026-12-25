@@ -7,6 +7,7 @@ struct ProactiveEvent {
   String fallback;      // spoken if the LLM call fails ("" = stay silent)
 };
 
+int  proactiveWakeMinute();                     // quiet hours end at this minute of day
 void proactiveBegin();                          // call after LittleFS is mounted
 bool proactiveNext(ProactiveEvent& ev);         // true when something should be spoken now
 String proactiveProcessTags(const String& in);  // handles and removes REMIND / CANCEL / ROUTINE tags
