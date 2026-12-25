@@ -188,8 +188,13 @@ String proactiveProcessTags(const String& in) {
 }
 
 String proactivePromptText() {
-  String p = "REMINDERS: To set one use <<REMIND:+MINUTES|what>> or <<REMIND:YYYY-MM-DD HH:MM|what>> (24-hour, "
-             "next future occurrence). To snooze, set a new +MINUTES reminder with the same text. To cancel use "
+  String p = "REMINDERS: Reminders are spoken notifications only — they NEVER perform hardware actions. "
+             "To set one use <<REMIND:+MINUTES|what to say>> or <<REMIND:YYYY-MM-DD HH:MM|what to say>> (24-hour, "
+             "next future occurrence). The reminder text must be a message to speak to the user, not an action tag. "
+             "If the user asks to do a device action after a delay (for example \"turn off relay after 2 minutes\"), "
+             "do NOT do the action now and do NOT schedule it as a silent action; instead set a reminder that tells the user "
+             "to do it, e.g. <<REMIND:+2|turn off the relay now>> and clearly say you will remind them (you cannot perform delayed hardware actions yet). "
+             "To snooze, set a new +MINUTES reminder with the same text. To cancel use "
              "<<CANCEL:keyword>> or <<CANCEL:all>>. To stop or restart a routine use <<ROUTINE:name|off>> or "
              "<<ROUTINE:name|on>>, name = water, morning, night or nudge. To change the wake up time, only when asked, use "
              "<<WAKE:HH:MM>> (24-hour). Nothing is spoken from 22:30 to the wake up time except good night, so warn "

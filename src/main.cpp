@@ -1181,10 +1181,28 @@ static bool looksLikeDeviceRequest(const String& userText) {
   return false;
 }
 
-// A follow-up like "make it blue" needs the hardware prompt even with no command keyword in the new message.
 static bool hasHardwareTag(const String& s) {
   return s.indexOf("<<GPIO:") >= 0 || s.indexOf("<<SERVO:") >= 0 || s.indexOf("<<OLED:") >= 0 ||
          s.indexOf("<<REMOTE:") >= 0 || s.indexOf("<<ALL_OFF>>") >= 0;
+}
+
+// A follow-up like "make it blue" needs the hardware prompt even with no command keyword.
+// Only treat the previous hardware turn as context when the new utterance is short and
+// looks like a follow-up, not when it is clearly a new question/search/topic.
+static bool looksLikeHardwareFollowUp(const String& userText) {
+  String t = userText;
+  t.toLowerCase();
+  for (int i = 0; i < (int)t.length(); i++) {
+    char c = t[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) t[i] = ' ';
+  }
+  t = " " + t + " ";
+  if (t.length() > 70) return false;
+  const char* cues[] = {" it ", " that ", " this ", " same ", " again ", " instead ", " more ", " less ",
+    " brighter ", " dimmer ", " darker ", " lighter ", " on ", " off ", " blue ", " red ", " green ",
+    " white ", " yellow ", " orange ", " purple ", " pink ", " cyan ", " color ", " colour "};
+  for (const char* c : cues) if (t.indexOf(c) >= 0) return true;
+  return false;
 }
 
 String askGroq(const String& userText, const String& searchContext = "", bool forceDevice = false) {
@@ -1222,8 +1240,9 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
     memoryClear();
     Serial.println("Memory cleared after inactivity.");
   }
-  bool deviceMode = forceDevice || looksLikeDeviceRequest(userText) ||
-                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant));   // follow-up like "make it blue"
+  bool deviceMode = forceDevice ||
+                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant) && looksLikeHardwareFollowUp(userText)) ||
+                    looksLikeDeviceRequest(userText);   // follow-up like "make it blue" only when it reads like one
   String deviceBlock;
   if (deviceMode) {
     deviceBlock =
@@ -1387,13 +1406,24 @@ static bool isSttSwitchPhrase(const String& text, bool& useGroq) {
   String t = text;
   t.trim();
   t.toLowerCase();
-  if (t.indexOf("sarvam") >= 0 && (t.indexOf("stt") >= 0 || t.indexOf("switch") >= 0 || t.indexOf("use") >= 0)) {
-    useGroq = false; return true;
+  // Collapse spaced-out letters like "S A R V A M" -> "sarvam" for matching.
+  String compact = "";
+  for (int i = 0; i < (int)t.length(); i++) {
+    char c = t[i];
+    if (c == ' ' && i + 2 <= (int)t.length() && t[i + 1] >= 'a' && t[i + 1] <= 'z' && (i + 2 == (int)t.length() || t[i + 2] == ' ')) continue;
+    compact += c;
   }
-  if ((t.indexOf("groq") >= 0 || t.indexOf("whisper") >= 0 || t.indexOf("fast") >= 0) &&
-      (t.indexOf("stt") >= 0 || t.indexOf("speech") >= 0 || t.indexOf("switch") >= 0 || t.indexOf("use") >= 0)) {
-    useGroq = true; return true;
-  }
+  bool mentionsSarvam = compact.indexOf("sarvam") >= 0 || compact.indexOf("servam") >= 0 || compact.indexOf("sarban") >= 0 ||
+                        compact.indexOf("saaras") >= 0 || compact.indexOf("sarva") >= 0 ||
+                        t.indexOf("सर्व") >= 0 || t.indexOf("सार") >= 0;
+  bool mentionsFast = compact.indexOf("groq") >= 0 || compact.indexOf("whisper") >= 0 || compact.indexOf("fast") >= 0 ||
+                      t.indexOf("ग्") >= 0 || t.indexOf("व्हिस्पर") >= 0;
+  bool hasIntent = compact.indexOf("stt") >= 0 || compact.indexOf("tts") >= 0 || compact.indexOf("speech") >= 0 ||
+                   compact.indexOf("switch") >= 0 || compact.indexOf("use") >= 0 || compact.indexOf("change") >= 0 ||
+                   compact.indexOf(" to ") >= 0;
+  // "switch to sarvam/fast" (or just "sarvam stt/tts") is enough even if words are misheard.
+  if (mentionsSarvam && hasIntent) { useGroq = false; return true; }
+  if (mentionsFast && hasIntent) { useGroq = true; return true; }
   return false;
 }
 
@@ -1425,7 +1455,7 @@ String askRuby(const String& userText) {
 
   // Decide hardware/search routing in code (one LLM call per turn).
   bool needDevice = looksLikeDeviceRequest(userText) ||
-                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant));
+                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant) && looksLikeHardwareFollowUp(userText));
   int reservedPinAsked = findReservedPinMention(userText);
   if (needDevice && reservedPinAsked >= 0) {
     Serial.printf("[safety] reserved pin %d requested, refusing.\n", reservedPinAsked);
