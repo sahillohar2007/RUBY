@@ -5,6 +5,8 @@
 #include "hardware_registry.h"
 #include "rgb_led.h"
 
+extern bool memoryApplyTag(const String& body, String& what, String& detail);
+
 // ----------------------------------------------------------------------------
 // Tag classification: hardware is allowed directly, but reserved pins and
 // invented tag names are rejected in code, not by the prompt.
@@ -44,9 +46,9 @@ AgentTagClass agentClassifyTag(const String& body) {
   int n = splitCols(t, f, 4);
   if (n < 2) return AgentTagClass::Reject;
 
-  // Non-physical actions: reminders, memory, search
+  // Non-physical actions: reminders, memory (SEARCH runs deterministically before the LLM call)
   if (f[0] == "REMIND" || f[0] == "CANCEL" || f[0] == "ROUTINE" || f[0] == "WAKE" ||
-      f[0] == "REMEMBER" || f[0] == "FORGET" || f[0] == "SEARCH") {
+      f[0] == "REMEMBER" || f[0] == "FORGET") {
     return f[1].length() ? AgentTagClass::Allowed : AgentTagClass::Reject;
   }
 
@@ -60,7 +62,6 @@ AgentTagClass agentClassifyTag(const String& body) {
              ? AgentTagClass::Allowed : AgentTagClass::Reject;
   }
 
-  if (f[0] == "OLED" && f[1] == "clear") return AgentTagClass::Allowed;
   if (n < 3) return AgentTagClass::Reject;
   String op = f[1];
   int pin = -1;
@@ -81,9 +82,6 @@ AgentTagClass agentClassifyTag(const String& body) {
       return AgentTagClass::Allowed;
     return AgentTagClass::Reject;
   }
-  if (f[0] == "OLED") {
-    return (op == "text" && f[2].length()) ? AgentTagClass::Allowed : AgentTagClass::Reject;
-  }
   return AgentTagClass::Reject;
 }
 
@@ -96,10 +94,16 @@ static bool addStep(AgentStep* steps, int& n, int maxSteps, const String& what, 
   return true;
 }
 
-static int countTags(const String& t) {
-  int c = 0, i = 0;
-  while ((i = t.indexOf("<<", i)) >= 0) { c++; i += 2; }
-  return c;
+struct HardwareStepCtx {
+  AgentStep* steps;
+  int* n;
+  int maxSteps;
+  bool* overflow;
+};
+
+static void onHardwareStep(const String& what, bool ok, const String& detail, void* rawCtx) {
+  HardwareStepCtx* ctx = static_cast<HardwareStepCtx*>(rawCtx);
+  if (!addStep(ctx->steps, *ctx->n, ctx->maxSteps, what, ok, detail)) *ctx->overflow = true;
 }
 
 int agentRunTags(String& text, AgentStep* steps, int maxSteps) {
@@ -113,6 +117,7 @@ int agentRunTags(String& text, AgentStep* steps, int maxSteps) {
     if (e < 0) { out += text.substring(i); break; }
     out += text.substring(i, s);
     String body = text.substring(s + 2, e);
+    body.trim();
     i = e + 2;
 
     if (body.startsWith("REMOTE:")) {
@@ -139,15 +144,18 @@ int agentRunTags(String& text, AgentStep* steps, int maxSteps) {
                   : body.startsWith("CANCEL:")  ? "cancel the reminder"
                   : body.startsWith("ROUTINE:") ? "change the routine" : "change the wake up time";
       if (!addStep(steps, n, maxSteps, what, ok, ok ? String("saved") : String("it could not be saved, the time or wording may be unclear"))) overflow = true;
+    } else if (body.startsWith("REMEMBER:") || body.startsWith("FORGET:") || body == "FORGET_ALL") {
+      String what, detail;
+      bool ok = memoryApplyTag(body, what, detail);
+      if (!addStep(steps, n, maxSteps, what, ok, detail)) overflow = true;
     } else {
-      out += text.substring(s, e + 2);   // memory, hardware and other tags continue down the pipeline
+      out += text.substring(s, e + 2);   // hardware and other tags continue down the pipeline
     }
   }
 
-  // LED, GPIO, servo and display commands give no confirmation, so they count as sent
-  int before = countTags(out);
-  out = parseAndExecuteActions(out);
-  if (before > countTags(out) && !addStep(steps, n, maxSteps, "run the hardware command", true, "sent, no confirmation available")) overflow = true;
+  // Dispatch GPIO / SERVO tags with real per-tag success/failure reporting.
+  HardwareStepCtx hwCtx{ steps, &n, maxSteps, &overflow };
+  parseAndExecuteActionsDetailed(out, onHardwareStep, &hwCtx);
 
   // Never report success when there were more actions than slots to verify them
   if (overflow && maxSteps > 0) {

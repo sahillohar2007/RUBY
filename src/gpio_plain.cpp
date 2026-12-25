@@ -11,19 +11,23 @@
 #include "esp32-hal-ledc.h"
 
 namespace {
-constexpr uint8_t MAX_LEDC_CHANNELS = 8;
+// Reserve LEDC channels 4..7 (timers 2..3) for plain GPIO PWM/tone so they
+// never share a timer with ESP32Servo (which uses timers 0..1 / channels 0..3).
+constexpr uint8_t FIRST_GPIO_LEDC_CHANNEL = 4;
+constexpr uint8_t GPIO_LEDC_CHANNEL_COUNT = 4;
 int8_t ledcChannelByPin[48];
 uint8_t nextLedcChannel = 0;
 
-uint8_t ensureLedcChannel(uint8_t pin, uint32_t frequency) {
-  if (pin >= sizeof(ledcChannelByPin)) return 0;
+bool ensureLedcChannel(uint8_t pin, uint32_t frequency, uint8_t& channelOut) {
+  if (pin >= sizeof(ledcChannelByPin)) return false;
   int8_t& channel = ledcChannelByPin[pin];
   if (channel < 0) {
-    channel = nextLedcChannel++ % MAX_LEDC_CHANNELS;
+    channel = static_cast<int8_t>(FIRST_GPIO_LEDC_CHANNEL + (nextLedcChannel++ % GPIO_LEDC_CHANNEL_COUNT));
     ledcAttachPin(pin, channel);
   }
   ledcSetup(channel, frequency, 8);
-  return static_cast<uint8_t>(channel);
+  channelOut = static_cast<uint8_t>(channel);
+  return true;
 }
 }
 
@@ -138,13 +142,20 @@ void gpioInit() {
   for (int8_t& channel : ledcChannelByPin) channel = -1;
 }
 
-void gpioExecute(const String& op, const String& args) {
+bool gpioExecute(const String& op, const String& args, String& detail) {
   int a1, a2, a3;
   parseIntArgs(args, a1, a2, a3);   // a1 = pin, correct even for "color" (a2/a3 unused there)
 
+  if (a1 < 0 || a1 > 48) {
+    detail = "invalid pin number " + String(a1);
+    Serial.printf("INVALID: pin %d out of range for GPIO action '%s'\n", a1, op.c_str());
+    return false;
+  }
+
   if (isPinBlocked(a1)) {
+    detail = "pin " + String(a1) + " is reserved or servo-attached";
     Serial.printf("BLOCKED: pin %d is reserved or servo-attached, refusing GPIO action '%s'\n", a1, op.c_str());
-    return;
+    return false;
   }
 
   bool isRgb = (a1 == RGB_LED_PIN);
@@ -166,6 +177,8 @@ void gpioExecute(const String& op, const String& args) {
       digitalWrite(a1, a2 ? HIGH : LOW);
     }
     Serial.printf("GPIO %d -> %s\n", a1, a2 ? "HIGH" : "LOW");
+    detail = "set pin " + String(a1) + (a2 ? " HIGH" : " LOW");
+    return true;
 
   } else if (op == "pulse") {
     int count = (a2 > 0 && a2 <= 20) ? a2 : 1;     // safety cap
@@ -179,84 +192,127 @@ void gpioExecute(const String& op, const String& args) {
       delay(ms);
     }
     Serial.printf("GPIO %d pulsed %dx\n", a1, count);
+    detail = "pulsed pin " + String(a1);
+    return true;
 
   } else if (op == "blink_start") {
     int intervalMs = (a2 > 0 && a2 <= 5000) ? a2 : 500;
     stopAnyContinuous(a1);   // a fresh blink_start replaces any running sequence too
     if (!isRgb) pinMode(a1, OUTPUT);
     startBlink(a1, intervalMs, isRgb ? rgbPinSetter : plainPinSetter);
+    detail = "started blinking pin " + String(a1);
+    return true;
 
   } else if (op == "blink_stop") {
     stopAnyContinuous(a1);
+    detail = "stopped blinking pin " + String(a1);
+    return true;
 
   } else if (op == "seq_start") {
     if (a1 != RGB_LED_PIN) {
+      detail = "seq_start only works on RGB LED pin " + String(RGB_LED_PIN);
       Serial.printf("seq_start only works on the RGB LED pin (%d), got pin %d\n", RGB_LED_PIN, a1);
-    } else {
-      SeqStep steps[MAX_SEQ_STEPS];
-      int pin;
-      int stepCount = parseSeqArgs(args, pin, steps, MAX_SEQ_STEPS);
-      if (stepCount == 0) {
-        Serial.println("seq_start: couldn't parse any valid steps, ignoring");
-      } else {
-        stopAnyContinuous(pin);   // a fresh sequence replaces any running blink too
-        startColorSequence(steps, stepCount);
-      }
+      return false;
     }
+    SeqStep steps[MAX_SEQ_STEPS];
+    int pin;
+    int stepCount = parseSeqArgs(args, pin, steps, MAX_SEQ_STEPS);
+    if (stepCount == 0) {
+      detail = "could not parse any valid sequence steps";
+      Serial.println("seq_start: couldn't parse any valid steps, ignoring");
+      return false;
+    }
+    stopAnyContinuous(pin);   // a fresh sequence replaces any running blink too
+    startColorSequence(steps, stepCount);
+    detail = "started color sequence";
+    return true;
 
   } else if (op == "seq_stop") {
     stopAnyContinuous(a1);
+    detail = "stopped color sequence";
+    return true;
 
   } else if (op == "color") {
     // args format: "PIN:R:G:B" — a1 already holds PIN from the parse above.
     if (a1 != RGB_LED_PIN) {
+      detail = "color op only works on RGB LED pin " + String(RGB_LED_PIN);
       Serial.printf("color op only works on the RGB LED pin (%d), got pin %d\n", RGB_LED_PIN, a1);
-    } else {
-      int firstColon = args.indexOf(':');
-      String rgbArgs = (firstColon == -1) ? "" : args.substring(firstColon + 1);   // "R:G:B"
-      int c1 = rgbArgs.indexOf(':');
-      int c2 = rgbArgs.indexOf(':', c1 + 1);
-      int r = (c1 == -1) ? 0 : rgbArgs.substring(0, c1).toInt();
-      int g = (c1 == -1 || c2 == -1) ? 0 : rgbArgs.substring(c1 + 1, c2).toInt();
-      int b = (c2 == -1) ? 0 : rgbArgs.substring(c2 + 1).toInt();
-      r = constrain(r, 0, 255); g = constrain(g, 0, 255); b = constrain(b, 0, 255);
-      rgbSetColor((uint8_t)r, (uint8_t)g, (uint8_t)b);
-      Serial.printf("RGB LED -> color R=%d G=%d B=%d\n", r, g, b);
+      return false;
     }
+    int firstColon = args.indexOf(':');
+    String rgbArgs = (firstColon == -1) ? "" : args.substring(firstColon + 1);   // "R:G:B"
+    int c1 = rgbArgs.indexOf(':');
+    int c2 = rgbArgs.indexOf(':', c1 + 1);
+    if (c1 == -1 || c2 == -1) {
+      detail = "color tag requires R:G:B values";
+      Serial.println("color op: missing R:G:B values, ignoring");
+      return false;
+    }
+    int r = constrain(rgbArgs.substring(0, c1).toInt(), 0, 255);
+    int g = constrain(rgbArgs.substring(c1 + 1, c2).toInt(), 0, 255);
+    int b = constrain(rgbArgs.substring(c2 + 1).toInt(), 0, 255);
+    rgbSetColor((uint8_t)r, (uint8_t)g, (uint8_t)b);
+    Serial.printf("RGB LED -> color R=%d G=%d B=%d\n", r, g, b);
+    detail = "RGB color set";
+    return true;
 
   } else if (op == "pwm") {
     int duty = constrain(a2, 0, 255);
     if (isRgb) {
       rgbSetBrightness((uint8_t)duty);
     } else {
-      const uint8_t channel = ensureLedcChannel(static_cast<uint8_t>(a1), 5000);
+      uint8_t channel = 0;
+      if (!ensureLedcChannel(static_cast<uint8_t>(a1), 5000, channel)) {
+        detail = "PWM is not supported on pin " + String(a1);
+        return false;
+      }
       ledcWrite(channel, duty);
     }
     Serial.printf("GPIO %d PWM duty=%d\n", a1, duty);
+    detail = "PWM set on pin " + String(a1);
+    return true;
 
   } else if (op == "tone") {
     int freq = (a2 > 0) ? a2 : 1000;
     int ms = (a3 > 0 && a3 <= 5000) ? a3 : 300;
-    const uint8_t channel = ensureLedcChannel(static_cast<uint8_t>(a1), static_cast<uint32_t>(freq));
+    uint8_t channel = 0;
+    if (!ensureLedcChannel(static_cast<uint8_t>(a1), static_cast<uint32_t>(freq), channel)) {
+      detail = "tone is not supported on pin " + String(a1);
+      return false;
+    }
     ledcWrite(channel, 128);   // ~50% duty square wave
     delay(ms);
     ledcWrite(channel, 0);
     Serial.printf("GPIO %d tone %dHz for %dms\n", a1, freq, ms);
+    detail = "played tone on pin " + String(a1);
+    return true;
 
   } else if (op == "read") {
     if (isRgb) {
+      detail = "cannot digitalRead the RGB LED data pin";
       Serial.println("Cannot digitalRead the RGB LED data pin, skipping.");
-    } else {
-      pinMode(a1, INPUT);
-      int val = digitalRead(a1);
-      Serial.printf("GPIO %d read = %d\n", a1, val);
+      return false;
     }
+    pinMode(a1, INPUT);
+    int val = digitalRead(a1);
+    Serial.printf("GPIO %d read = %d\n", a1, val);
+    detail = "read " + String(val);
+    return true;
 
   } else if (op == "analogread") {
+    if (isRgb) {
+      detail = "cannot analogRead the RGB LED data pin";
+      Serial.println("Cannot analogRead the RGB LED data pin, skipping.");
+      return false;
+    }
     int val = analogRead(a1);
     Serial.printf("GPIO %d analogRead = %d\n", a1, val);
+    detail = "analogRead " + String(val);
+    return true;
 
   } else {
+    detail = "unknown GPIO op: " + op;
     Serial.println("Unknown GPIO op: " + op);
+    return false;
   }
 }

@@ -5,8 +5,11 @@
 
 #include "rgb_led.h"
 #include <Adafruit_NeoPixel.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static Adafruit_NeoPixel rgbLed(RGB_LED_COUNT, RGB_LED_PIN, NEO_GRB + NEO_KHZ800);
+static SemaphoreHandle_t rgbMutex = nullptr;
 
 // ----------------------------------------------------------------------------
 // Persisted state. lastR/G/B is the "remembered" full-intensity color —
@@ -18,6 +21,14 @@ static Adafruit_NeoPixel rgbLed(RGB_LED_COUNT, RGB_LED_PIN, NEO_GRB + NEO_KHZ800
 static uint8_t lastR = 255, lastG = 255, lastB = 255;   // default: white, until `color` is used
 static uint8_t brightness = 255;                          // 0-255, applied as a scale factor
 static bool isOn = false;
+
+static void rgbLock() {
+  if (rgbMutex) xSemaphoreTake(rgbMutex, portMAX_DELAY);
+}
+
+static void rgbUnlock() {
+  if (rgbMutex) xSemaphoreGive(rgbMutex);
+}
 
 const char* RGB_PROMPT_FRAGMENT =
   "This ESP32-S3 board has an onboard WS2812 RGB LED on pin 48. It REMEMBERS its color: "
@@ -42,11 +53,12 @@ const char* RGB_PROMPT_FRAGMENT =
   "whole list forever with each color's own duration.\n";
 
 void rgbInit() {
+  if (!rgbMutex) rgbMutex = xSemaphoreCreateMutex();
   rgbLed.begin();
   rgbLed.show();   // initialize to off
 }
 
-static void applyPixel() {
+static void applyPixelLocked() {
   if (isOn) {
     float scale = brightness / 255.0f;
     rgbLed.setPixelColor(0, rgbLed.Color(
@@ -61,28 +73,39 @@ static void applyPixel() {
 }
 
 void rgbSetColor(uint8_t r, uint8_t g, uint8_t b) {
+  rgbLock();
   lastR = r; lastG = g; lastB = b;
   isOn = true;   // setting a specific color implies the user wants to see it now
-  applyPixel();
+  applyPixelLocked();
+  rgbUnlock();
 }
 
 void rgbSetOnState(bool on) {
+  rgbLock();
   isOn = on;
-  applyPixel();   // uses whatever lastR/G/B + brightness already are — this is the actual fix
+  applyPixelLocked();   // uses whatever lastR/G/B + brightness already are — this is the actual fix
+  rgbUnlock();
 }
 
 void rgbSetBrightness(uint8_t b) {
+  rgbLock();
   brightness = b;
   isOn = true;
-  applyPixel();
+  applyPixelLocked();
+  rgbUnlock();
 }
 
 void rgbGetLastColor(uint8_t& r, uint8_t& g, uint8_t& b) {
+  rgbLock();
   r = lastR; g = lastG; b = lastB;
+  rgbUnlock();
 }
 
 bool rgbIsOn() {
-  return isOn;
+  rgbLock();
+  bool on = isOn;
+  rgbUnlock();
+  return on;
 }
 
 // Rough nearest-name match so the status text says "red" instead of just
@@ -102,10 +125,14 @@ static const char* nearestColorName(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 String rgbGetStatusText() {
-  String name = nearestColorName(lastR, lastG, lastB);
+  rgbLock();
+  uint8_t r = lastR, g = lastG, b = lastB, br = brightness;
+  bool on = isOn;
+  rgbUnlock();
+  String name = nearestColorName(r, g, b);
   String s = "Current RGB LED (pin 48) state: it is currently ";
-  s += isOn ? "ON" : "OFF";
-  s += ", remembered color is R=" + String(lastR) + " G=" + String(lastG) + " B=" + String(lastB);
-  s += " (roughly " + name + "), brightness " + String(brightness) + "/255.\n";
+  s += on ? "ON" : "OFF";
+  s += ", remembered color is R=" + String(r) + " G=" + String(g) + " B=" + String(b);
+  s += " (roughly " + name + "), brightness " + String(br) + "/255.\n";
   return s;
 }

@@ -6,7 +6,7 @@
 // Instead of one big file with hardcoded if/else chains for every peripheral,
 // each hardware type lives in its own component (its own .h/.cpp pair) and
 // registers itself here with:
-//   - a tag namespace  ("GPIO", "SERVO", "OLED", ...)
+//   - a tag namespace  ("GPIO", "SERVO", ...)
 //   - a prompt fragment describing its own tags to the LLM
 //   - an execute() function that handles its own tags
 //   - an init() function called once at boot
@@ -30,8 +30,9 @@
 // ----------------------------------------------------------------------------
 // Component interface
 // ----------------------------------------------------------------------------
-typedef void (*ExecuteFn)(const String& op, const String& args);
+typedef bool (*ExecuteFn)(const String& op, const String& args, String& detail);
 typedef void (*InitFn)();
+typedef void (*ActionResultFn)(const String& what, bool ok, const String& detail, void* ctx);
 
 struct HardwareComponent {
   const char* tagNamespace;     // e.g. "GPIO" — tags look like <<GPIO:op:args>>
@@ -56,7 +57,7 @@ String buildActionDescriptions();
 // ----------------------------------------------------------------------------
 // Reserved pins — hard-blocked across ALL components, no matter what the LLM
 // asks for. Enforced here (not just described in the prompt) so a bad model
-// output can never step on the audio pipeline, button, or OLED bus.
+// output can never step on the audio pipeline or button wiring.
 // ----------------------------------------------------------------------------
 bool isPinReserved(int pin);
 
@@ -80,9 +81,13 @@ void setupHardware();
 
 // ----------------------------------------------------------------------------
 // Scans the reply for every registered component's tags (e.g. <<GPIO:...>>,
-// <<SERVO:...>>, <<OLED:...>>), dispatches each to that component's execute(),
+// <<SERVO:...>>), dispatches each to that component's execute(),
 // and returns the reply with all tags stripped so TTS doesn't speak them.
 // ----------------------------------------------------------------------------
 String parseAndExecuteActions(const String& reply);
+
+// Detailed variant used by agent.cpp: mutates `text` to remove executed tags
+// and calls `onResult` once per dispatched tag with its real success/detail.
+int parseAndExecuteActionsDetailed(String& text, ActionResultFn onResult, void* ctx);
 
 #endif

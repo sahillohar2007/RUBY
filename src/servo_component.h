@@ -32,7 +32,7 @@
 extern const char* SERVO_PROMPT_FRAGMENT;
 
 void servoInit();   // called once from setupHardware() — reserves LEDC timers for ESP32Servo
-void servoExecute(const String& op, const String& args);
+bool servoExecute(const String& op, const String& args, String& detail);
 
 // ----------------------------------------------------------------------------
 // State/helpers — usable directly from your own code too, not just via tags.

@@ -132,13 +132,13 @@ static void parseIntArgs(const String& args, int& a1, int& a2, int& a3) {
 }
 
 void servoInit() {
+  // Reserve LEDC timers 0..1 (channels 0..3) for ESP32Servo; timers 2..3
+  // (channels 4..7) stay free for gpio_plain PWM/tone so frequencies never clash.
   ESP32PWM::allocateTimer(0);
   ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);   // reserve LEDC timers for ESP32Servo before anything else grabs them
 }
 
-void servoExecute(const String& op, const String& args) {
+bool servoExecute(const String& op, const String& args, String& detail) {
   int a1, a2, a3;
   parseIntArgs(args, a1, a2, a3);
 
@@ -148,18 +148,39 @@ void servoExecute(const String& op, const String& args) {
   if (a1 <= 0) a1 = DEFAULT_SERVO_PIN;
 
   if (op == "attach") {
-    attachServo(a1);
+    bool ok = attachServo(a1);
+    detail = ok ? ("servo attached on pin " + String(a1))
+                : ("could not attach servo on pin " + String(a1));
+    return ok;
 
   } else if (op == "write") {
+    if (!isServoAttached(a1)) {
+      detail = "servo on pin " + String(a1) + " is not attached";
+      Serial.printf("Servo on pin %d not attached, ignoring write\n", a1);
+      return false;
+    }
     writeServoAngle(a1, a2);
+    detail = "servo pin " + String(a1) + " moved to " + String(constrain(a2, 0, 180));
+    return true;
 
   } else if (op == "writeus") {
+    if (!isServoAttached(a1)) {
+      detail = "servo on pin " + String(a1) + " is not attached";
+      Serial.printf("Servo on pin %d not attached, ignoring writeus\n", a1);
+      return false;
+    }
     writeServoMicroseconds(a1, a2);
+    detail = "servo pin " + String(a1) + " set to " + String(constrain(a2, 400, 2600)) + "us";
+    return true;
 
   } else if (op == "detach") {
     detachServo(a1);
+    detail = "servo detached on pin " + String(a1);
+    return true;
 
   } else {
+    detail = "unknown SERVO op: " + op;
     Serial.println("Unknown SERVO op: " + op);
+    return false;
   }
 }

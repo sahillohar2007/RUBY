@@ -14,9 +14,6 @@
 //   - "ArduinoJson" by Benoit Blanchon (v7.x)
 //   - "Adafruit NeoPixel"      (onboard WS2812 RGB LED on pin 48)
 //   - "ESP32Servo"             (servo/ESC control)
-//   - "Adafruit SSD1306"       (OLED display)
-//   - "Adafruit GFX Library"   (OLED text rendering)
-//   - "Adafruit BusIO"         (auto-installed as a dependency of the above two)
 //
 // Hardware control is a component registry, not one big file:
 //   hardware_registry.h/.cpp  - reserved pins, registration table, tag dispatch
@@ -27,7 +24,6 @@
 //                                each with its own duration, looping forever)
 //   servo_component.h/.cpp    - servo attach/write/detach, remembers last angle,
 //                                defaults to DEFAULT_SERVO_PIN when the user omits a pin
-//   oled_component.h/.cpp     - SSD1306 text display
 //   motor_math.h/.cpp         - PID + motor-mixing helpers (not tag-driven)
 // See hardware_registry.h for how to add a new peripheral.
 // ============================================================================
@@ -983,7 +979,7 @@ static String sendToSarvamSTT() {
     "saaras:v4\r\n"
     "--" + boundary + "\r\n"
     "Content-Disposition: form-data; name=\"keyterms\"\r\n\r\n"
-    "[\"Ruby\",\"Sahil\",\"OLED\",\"servo\",\"LED\"]\r\n"
+    "[\"Ruby\",\"Sahil\",\"servo\",\"LED\",\"relay\",\"display\"]\r\n"
     "--" + boundary + "\r\n"
     "Content-Disposition: form-data; name=\"mode\"\r\n\r\n"
     "translit\r\n"
@@ -1113,11 +1109,57 @@ String getLongTermMemoryPromptText() {
   return t;
 }
 
+// Runs a single memory tag body ("REMEMBER:...", "FORGET:...", "FORGET_ALL").
+// Used by both agentRunTags() (so memory steps work inside goals and never
+// get dropped on partial failure) and processMemoryTags().
+bool memoryApplyTag(const String& body, String& what, String& detail) {
+  int colon = body.indexOf(':');
+  String name = colon >= 0 ? body.substring(0, colon) : body;
+  String value = colon >= 0 ? body.substring(colon + 1) : String("");
+  name.trim();
+  value.trim();
+
+  if (name == "REMEMBER") {
+    what = "remember that";
+    if (value.length() < 3) { detail = "the fact was too short"; return false; }
+    int r = ltmAdd(value);
+    if (r == -1) { detail = "long-term memory is full"; return false; }
+    if (r == 1) { ltmSave(); Serial.printf("Long-term memory updated: %d facts.\n", ltmCount); detail = "saved"; }
+    else { detail = "already remembered"; }
+    return true;
+  }
+  if (name == "FORGET") {
+    what = "forget that";
+    if (value.length() < 3) { detail = "the keyword was too short"; return false; }
+    int removed = ltmForget(value);
+    if (removed > 0) {
+      ltmSave();
+      Serial.printf("Long-term memory updated: %d facts.\n", ltmCount);
+      detail = "removed " + String(removed) + " fact(s)";
+      return true;
+    }
+    detail = "no matching fact found";
+    return false;
+  }
+  if (name == "FORGET_ALL") {
+    what = "forget everything";
+    ltmCount = 0;
+    for (int k = 0; k < LTM_MAX_FACTS; k++) ltmFacts[k] = "";
+    ltmSave();
+    Serial.printf("Long-term memory updated: %d facts.\n", ltmCount);
+    detail = "cleared";
+    return true;
+  }
+  what = "update memory";
+  detail = "unknown memory tag";
+  return false;
+}
+
 // Runs <<REMEMBER:..>>, <<FORGET:..>> and <<FORGET_ALL>> tags and removes them from the reply.
 // Other tags (GPIO, SERVO, ...) are left untouched for parseAndExecuteActions().
 String processMemoryTags(const String& in) {
   String out = "";
-  bool changed = false, full = false;
+  bool full = false;
   int i = 0;
   while (i < (int)in.length()) {
     int s = in.indexOf("<<", i);
@@ -1126,26 +1168,15 @@ String processMemoryTags(const String& in) {
     if (e < 0) { out += in.substring(i); break; }
     out += in.substring(i, s);
     String tag = in.substring(s + 2, e);
-    int colon = tag.indexOf(':');
-    String name = colon >= 0 ? tag.substring(0, colon) : tag;
-    String value = colon >= 0 ? tag.substring(colon + 1) : String("");
-    name.trim();
-    value.trim();
-    if (name == "REMEMBER") {
-      int r = ltmAdd(value);
-      if (r == 1) changed = true; else if (r == -1) full = true;
-    } else if (name == "FORGET") {
-      if (ltmForget(value) > 0) changed = true;
-    } else if (name == "FORGET_ALL") {
-      ltmCount = 0;
-      for (int k = 0; k < LTM_MAX_FACTS; k++) ltmFacts[k] = "";
-      changed = true;
+    tag.trim();
+    if (tag.startsWith("REMEMBER:") || tag.startsWith("FORGET:") || tag == "FORGET_ALL") {
+      String what, detail;
+      if (!memoryApplyTag(tag, what, detail) && detail == "long-term memory is full") full = true;
     } else {
       out += in.substring(s, e + 2);   // not a memory tag, keep it
     }
     i = e + 2;
   }
-  if (changed) { ltmSave(); Serial.printf("Long-term memory updated: %d facts.\n", ltmCount); }
   out.trim();
   if (full) out += " My memory is full, so I could not save that.";
   return out;
@@ -1173,7 +1204,7 @@ static bool looksLikeDeviceRequest(const String& userText) {
   }
   t = " " + t + " ";
   const char* words[] = {"led", "light", "lamp", "bulb", "fan", "relay", "plug", "socket", "switch", "servo",
-    "oled", "display", "screen", "pin", "gpio", "blink", "flash", "fade", "color", "colour", "red", "green",
+    "display", "screen", "pin", "gpio", "blink", "flash", "fade", "color", "colour", "red", "green",
     "blue", "yellow", "white", "orange", "purple", "pink", "cyan", "brightness", "dim", "buzzer", "tone", "beep",
     "motor", "angle", "degree", "rotate", "turn on", "turn off", "everything", "scene", "sequence",
     "on kar", "off kar", "chalu", "band kar", "jala", "bujha", "laga"};
@@ -1182,7 +1213,7 @@ static bool looksLikeDeviceRequest(const String& userText) {
 }
 
 static bool hasHardwareTag(const String& s) {
-  return s.indexOf("<<GPIO:") >= 0 || s.indexOf("<<SERVO:") >= 0 || s.indexOf("<<OLED:") >= 0 ||
+  return s.indexOf("<<GPIO:") >= 0 || s.indexOf("<<SERVO:") >= 0 ||
          s.indexOf("<<REMOTE:") >= 0 || s.indexOf("<<ALL_OFF>>") >= 0;
 }
 
@@ -1263,7 +1294,7 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
   sysMsg["role"] = "system";
   sysMsg["content"] =
     "Your name is Ruby. You are a general-purpose voice assistant. You can chat, answer questions on any "
-    "topic (science, history, general knowledge, advice, etc.), and you ALSO have direct GPIO/servo/OLED "
+    "topic (science, history, general knowledge, advice, etc.), and you ALSO have direct GPIO/servo/display "
     "hardware control as an extra ability — hardware control is one thing you can do, not the only "
     "thing you are. Never refuse or deflect a question just because it isn't about hardware; answer "
     "normally like any knowledgeable assistant would, in your usual 1-3 short spoken sentences.\n" +
@@ -1362,6 +1393,7 @@ static String groqReviewStep(const String& userText, const String& draft, const 
     "Decide what to do. If trying again or correcting a mistake could help (for example a wrong device name or an unclear "
     "time), reply with ONLY the corrected action tag(s) for the failed steps, never the steps that already worked. If it "
     "cannot be fixed, reply with exactly GIVE_UP. Never claim success. These are the action tags you can use:\n" +
+    buildActionDescriptions() + getReservedPinsPromptText() + rgbGetStatusText() +
     remotePromptText() + scenesPromptText() + proactivePromptText();
   JsonObject user = messages.add<JsonObject>();
   user["role"] = "user";
@@ -1390,12 +1422,17 @@ static String buildSearchQuery(const String& userText) {
   String low = q;
   low.toLowerCase();
   if (low.indexOf("weather") >= 0 || low.indexOf("forecast") >= 0) {
+    const char* prefixes[] = {"lives in ", "city is ", "location is ", "from "};
     for (int i = 0; i < ltmCount; i++) {
       String f = ltmFacts[i];
       f.toLowerCase();
-      if (f.indexOf("city") >= 0 || f.indexOf("lives in") >= 0 || f.indexOf("location") >= 0) {
-        int c = ltmFacts[i].indexOf("is ");
-        if (c >= 0) { q += " " + ltmFacts[i].substring(c + 3); break; }
+      for (const char* p : prefixes) {
+        int pos = f.indexOf(p);
+        if (pos >= 0) {
+          String loc = ltmFacts[i].substring(pos + strlen(p));
+          loc.trim();
+          if (loc.length() > 0) { q += " " + loc; return q; }
+        }
       }
     }
   }
@@ -1418,7 +1455,7 @@ static bool isSttSwitchPhrase(const String& text, bool& useGroq) {
                         t.indexOf("सर्व") >= 0 || t.indexOf("सार") >= 0;
   bool mentionsFast = compact.indexOf("groq") >= 0 || compact.indexOf("whisper") >= 0 || compact.indexOf("fast") >= 0 ||
                       t.indexOf("ग्") >= 0 || t.indexOf("व्हिस्पर") >= 0;
-  bool hasIntent = compact.indexOf("stt") >= 0 || compact.indexOf("tts") >= 0 || compact.indexOf("speech") >= 0 ||
+  bool hasIntent = compact.indexOf("stt") >= 0 || compact.indexOf("speech") >= 0 ||
                    compact.indexOf("switch") >= 0 || compact.indexOf("use") >= 0 || compact.indexOf("change") >= 0 ||
                    compact.indexOf(" to ") >= 0;
   // "switch to sarvam/fast" (or just "sarvam stt/tts") is enough even if words are misheard.
@@ -1486,8 +1523,7 @@ String askRuby(const String& userText) {
   if (needDevice) {
     int reservedPinClaim = findReservedPinMention(reply);
     bool hadAllowedTag = sanitized.indexOf("<<GPIO:") >= 0 || sanitized.indexOf("<<SERVO:") >= 0 ||
-                         sanitized.indexOf("<<OLED:") >= 0 || sanitized.indexOf("<<REMOTE:") >= 0 ||
-                         sanitized.indexOf("<<ALL_OFF>>") >= 0;
+                         sanitized.indexOf("<<REMOTE:") >= 0 || sanitized.indexOf("<<ALL_OFF>>") >= 0;
     if (reservedPinClaim >= 0 && !hadAllowedTag) {
       Serial.printf("[safety] blocked hallucinated claim about reserved pin %d.\n", reservedPinClaim);
       sanitized = "I can't control pin " + String(reservedPinClaim) + " because it's a reserved pin.";
@@ -1507,15 +1543,12 @@ String askRuby(const String& userText) {
 }
 
 // ============================================================================
-// STEP 3: Sarvam TTS — reply text -> WAV bytes -> play on MAX98357A
-// ============================================================================
-
-// ============================================================================
 // STEP 3: Sarvam TTS — non-blocking streaming playback with barge-in support
 // ============================================================================
 
 static volatile bool ttsActive = false;
 static volatile bool ttsAbort = false;
+static portMUX_TYPE ttsPlayerMux = portMUX_INITIALIZER_UNLOCKED;
 static WavStreamPlayer* activeTtsPlayer = nullptr;
 
 bool speechPlaying() { return ttsActive; }
@@ -1523,7 +1556,9 @@ bool speechPlaying() { return ttsActive; }
 void stopSpeechNow() {
   ttsAbort = true;
   gTtsAbort = true;
+  portENTER_CRITICAL(&ttsPlayerMux);
   if (activeTtsPlayer) activeTtsPlayer->aborted = true;
+  portEXIT_CRITICAL(&ttsPlayerMux);
 }
 
 // Runs in its own task so loop() can keep watching the mic for barge-in.
@@ -1557,7 +1592,10 @@ static void speakWithSarvamTTSStream(const String& text) {
   int httpCode = http.POST(reqBody);
   if (httpCode == 200) {
     WavStreamPlayer player(I2S_SPK_PORT, TTS_SAMPLE_RATE);
+    portENTER_CRITICAL(&ttsPlayerMux);
     activeTtsPlayer = &player;
+    if (ttsAbort) player.aborted = true;
+    portEXIT_CRITICAL(&ttsPlayerMux);
     int written = http.writeToStream(&player);
     if (written < 0 && !ttsAbort) {
       Serial.printf("TTS stream error: %d (%s) - response likely truncated early\n",
@@ -1574,7 +1612,9 @@ static void speakWithSarvamTTSStream(const String& text) {
     } else if (!player.finish()) {
       Serial.println("TTS playback did not finish cleanly.");
     }
+    portENTER_CRITICAL(&ttsPlayerMux);
     activeTtsPlayer = nullptr;
+    portEXIT_CRITICAL(&ttsPlayerMux);
   } else {
     Serial.printf("TTS HTTP error: %d\n", httpCode);
     Serial.println(http.getString());
@@ -1672,7 +1712,6 @@ void loop() {
     String tickSpeech;
     if (agentTick(tickSpeech) && tickSpeech.length() > 0) {
       speakWithSarvamTTS(tickSpeech);
-      followUpActive = true;   // so "yes" / "no" is heard without the wake word
       return;
     }
   }
@@ -1723,12 +1762,6 @@ void loop() {
         String reply = askRuby(transcript);
         unsigned long groqMs = millis() - groqStart;
         Serial.printf("[TIMING] Groq: %lu ms\n", groqMs);
-
-        reply = processMemoryTags(reply);
-        reply = proactiveProcessTags(reply);
-        reply = remoteProcessTags(reply);
-        reply = scenesProcessTags(reply);
-        reply = parseAndExecuteActions(reply);
 
         speakWithSarvamTTS(reply);
         Serial.printf("[TIMING] Time to speech: %lu ms (playback runs in background)\n", sttMs + groqMs);

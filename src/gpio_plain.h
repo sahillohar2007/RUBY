@@ -15,6 +15,6 @@
 extern const char* GPIO_PROMPT_FRAGMENT;
 
 void gpioInit();   // currently a no-op (pins are configured on first use); kept for registry symmetry
-void gpioExecute(const String& op, const String& args);
+bool gpioExecute(const String& op, const String& args, String& detail);
 
 #endif

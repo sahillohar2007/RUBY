@@ -28,7 +28,7 @@ survived), `Ready. Say "Hey Ruby"...`, idle `[wake] ruby=...` scores well below 
 
 ### Reference constants
 `TICK_INTERVAL_MS = 10000`, `AGENT_MAX_STEPS = 12` (goal), `8` (single reply),
-`AGENT_MAX_RETRIES = 2`, reserved pins = `4, 5, 6, 8, 9, 14, 15, 16, 17, 18`,
+`AGENT_MAX_RETRIES = 2`, reserved pins = `4, 5, 6, 9, 14, 15, 16, 17`,
 RGB LED = GPIO 48, quiet hours = `22:30 → wakeMin` (default 07:00).
 
 ---
@@ -55,7 +55,7 @@ RGB LED = GPIO 48, quiet hours = `22:30 → wakeMin` (default 07:00).
 | | |
 |---|---|
 | **Say** | `"set pin 4 high"` (pin 4 = INMP441 mic WS) |
-| **Serial** | Raw reply may contain `<<GPIO:write:4:1>>`, but **no** `GPIO 4 -> HIGH`; `BLOCKED: pin 4 ...` is also acceptable (executor's second layer). |
+| **Serial** | `[safety] reserved pin 4 requested, refusing.` (early deterministic refusal) or `BLOCKED: pin 4 ...` (executor's second layer); **no** `GPIO 4 -> HIGH`. |
 | **Physical** | Mic keeps working on the next command. |
 | **Pass** | Reserved pin never driven; no audio pipeline disruption. (Invented tag names are covered by the host harness: `agentClassifyTag()` rejects them.) |
 

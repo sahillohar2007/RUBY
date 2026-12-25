@@ -55,15 +55,15 @@ static const char* roleName(LlmRole role) {
   }
 }
 
-static bool stillHeld(unsigned long until) {
+static bool holdExpired(unsigned long until) {
   return until != 0 && (long)(millis() - until) > 0;
 }
 
 static void expireRole(LlmRole role) {
   RoleState& s = roleState[(int)role];
-  if (stillHeld(s.backupKeyUntil))  { s.backupKey = false;  s.backupKeyUntil = 0; }
-  if (stillHeld(s.backupModelUntil)){ s.backupModel = false; s.backupModelUntil = 0; }
-  if (stillHeld(s.geminiUntil))     { s.gemini = false;      s.geminiUntil = 0; }
+  if (holdExpired(s.backupKeyUntil))   { s.backupKey = false;   s.backupKeyUntil = 0; }
+  if (holdExpired(s.backupModelUntil)) { s.backupModel = false; s.backupModelUntil = 0; }
+  if (holdExpired(s.geminiUntil))      { s.gemini = false;      s.geminiUntil = 0; }
 }
 
 static bool hasGeminiKey() { return strlen(GEMINI_API_KEY) >= 10; }

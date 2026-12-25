@@ -7,21 +7,17 @@
 #include "gpio_plain.h"
 #include "rgb_led.h"
 #include "servo_component.h"
-#include "oled_component.h"
 #include "blink_task.h"
 #include "color_sequence.h"
 
 // ----------------------------------------------------------------------------
-// Reserved pins — built from each component's own pin constants where
-// possible (e.g. I2C_SDA_PIN/I2C_SCL_PIN from oled_component.h) so this list
-// can't silently drift out of sync with what those components actually use.
+// Reserved pins — keep in sync with the actual wiring used by core firmware.
 // ----------------------------------------------------------------------------
 static const int RESERVED_PINS[] = {
   4, 5, 6,                    // INMP441 mic (I2S_NUM_0: WS, SCK, SD)
   15, 16, 17,                 // MAX98357A speaker (I2S_NUM_1: BCLK, LRC, DIN)
   9,                          // push-to-talk button
-  14,                         // listening indicator LED (firmware only)
-  I2C_SDA_PIN, I2C_SCL_PIN    // OLED I2C bus (see oled_component.h)
+  14                          // listening indicator LED (firmware only)
 };
 static const int RESERVED_PINS_COUNT = sizeof(RESERVED_PINS) / sizeof(RESERVED_PINS[0]);
 
@@ -72,7 +68,7 @@ String getReservedPinsPromptText() {
     text += String(RESERVED_PINS[i]);
     if (i < RESERVED_PINS_COUNT - 1) text += ", ";
   }
-  text += " are reserved for the audio pipeline, button, listening LED, and OLED I2C bus — never target these pins.\n";
+  text += " are reserved for the audio pipeline, button, and listening LED — never target these pins.\n";
   return text;
 }
 
@@ -107,7 +103,6 @@ void setupHardware() {
   registerHardwareComponent({ "GPIO",  GPIO_PROMPT_FRAGMENT,  gpioExecute,  gpioInit });
   registerHardwareComponent({ "RGB",   RGB_PROMPT_FRAGMENT,   nullptr,      rgbInit });    // state-only: tags dispatch via GPIO, but RGB owns its own color/brightness state and prompt text
   registerHardwareComponent({ "SERVO", SERVO_PROMPT_FRAGMENT, servoExecute, servoInit });
-  registerHardwareComponent({ "OLED",  OLED_PROMPT_FRAGMENT,  oledExecute,  oledInit });
 
   for (int i = 0; i < componentCount; i++) {
     if (components[i].init) components[i].init();
@@ -124,8 +119,8 @@ void setupHardware() {
 // order, in a single pass over the reply text. No component-specific code
 // here at all; this function never needs to change when you add a component.
 // ----------------------------------------------------------------------------
-String parseAndExecuteActions(const String& reply) {
-  String cleaned = reply;
+int parseAndExecuteActionsDetailed(String& cleaned, ActionResultFn onResult, void* ctx) {
+  int executed = 0;
 
   for (int i = 0; i < componentCount; i++) {
     if (!components[i].execute) continue;   // state-only component (e.g. RGB) — no tags of its own to scan for
@@ -144,7 +139,13 @@ String parseAndExecuteActions(const String& reply) {
       String op = (firstColon == -1) ? inner : inner.substring(0, firstColon);
       String args = (firstColon == -1) ? "" : inner.substring(firstColon + 1);
 
-      components[i].execute(op, args);
+      String detail;
+      bool ok = components[i].execute(op, args, detail);
+      if (onResult) {
+        String what = String(components[i].tagNamespace) + ":" + inner;
+        onResult(what, ok, detail, ctx);
+      }
+      executed++;
 
       cleaned = cleaned.substring(0, tagStart) + cleaned.substring(tagEnd + 2);
       searchStart = tagStart;
@@ -152,5 +153,11 @@ String parseAndExecuteActions(const String& reply) {
   }
 
   cleaned.trim();
+  return executed;
+}
+
+String parseAndExecuteActions(const String& reply) {
+  String cleaned = reply;
+  parseAndExecuteActionsDetailed(cleaned, nullptr, nullptr);
   return cleaned;
 }

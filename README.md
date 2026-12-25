@@ -1,6 +1,6 @@
 # Ruby ESP32-S3 Voice Assistant — PlatformIO
 
-This project is a PlatformIO conversion of the uploaded Arduino sketch for an ESP32-S3 voice assistant using an INMP441 microphone, MAX98357A I2S speaker amplifier, push-to-talk button, onboard WS2812 RGB LED, optional SSD1306 OLED, and servo output.
+This project is a PlatformIO conversion of the uploaded Arduino sketch for an ESP32-S3 voice assistant using an INMP441 microphone, MAX98357A I2S speaker amplifier, push-to-talk button, onboard WS2812 RGB LED, and servo output.
 
 ## Hardware profile
 
@@ -15,13 +15,13 @@ The default environment targets an ESP32-S3 board with **OPI PSRAM**, because th
 | MAX98357A LRC | 16 | I2S speaker, I2S1 |
 | MAX98357A DIN | 17 | I2S speaker, I2S1 |
 | Push-to-talk button | 9 | Button connects GPIO9 to GND; internal pull-up enabled |
-| OLED SDA / SCL | 8 / 18 | I2C address `0x3C` |
+| Listening indicator LED | 14 | Firmware-only indicator (reserved) |
 | Onboard RGB LED | 48 | One WS2812 pixel |
 | Default servo pin | 11 | Servo component fallback pin |
 
 ## Credentials
 
-Copy `include/secrets.h.example` to `include/secrets.h` and set the Wi-Fi, Sarvam, and Groq credentials. `include/secrets.h` is ignored by Git. The distributed project contains only empty placeholders and does not include the credentials from the uploaded source.
+Copy `include/secrets.h.example` to `include/secrets.h` and set the Wi-Fi, Sarvam, Groq, and Tavily credentials (plus optional `GROQ_API_KEY_2` and `GEMINI_API_KEY` for LLM failover). `include/secrets.h` is ignored by Git. The distributed project contains only empty placeholders and does not include the credentials from the uploaded source.
 
 ## Build and upload
 
@@ -49,7 +49,14 @@ The copied credential header was replaced by an empty local placeholder and a sa
 
 The GPIO PWM and tone implementation now uses the legacy ESP32 LEDC channel API exposed by the selected Arduino-ESP32 framework. A small per-pin channel table prevents PWM and tone operations from incorrectly passing a GPIO number where the framework expects a channel number.
 
-The original component separation is preserved: hardware registration, GPIO dispatch, RGB state, servo control, OLED control, blink scheduling, color sequencing, and motor math remain isolated in their respective modules. The two FreeRTOS visual-effect tasks remain pinned to Core 0, while the voice/network loop stays in the main Arduino task.
+The original component separation is preserved: hardware registration, GPIO dispatch, RGB state, servo control, blink scheduling, color sequencing, and motor math remain isolated in their respective modules. The two FreeRTOS visual-effect tasks remain pinned to Core 0, while the voice/network loop stays in the main Arduino task.
+
+## Additional features
+
+- **Wake word & barge-in:** On-device Edge Impulse keyword spotting (`"ruby"`) with energy-based VAD command capture, 15 s follow-up window, and streaming TTS playback (`WavStreamPlayer`) with barge-in.
+- **STT/LLM routing:** Groq `whisper-large-v3-turbo` STT primary with Sarvam `saaras:v4` transliteration fallback, deterministic routing (device / Tavily web search / goal / status / stop), and role-based LLM failover (`Converser`, `Planner`, `Reviewer`, `Proactive`) in `src/groq_client.cpp`. Note that Groq Whisper returns text without a language code, so `detectedLanguageCode` defaults to `en-IN` unless Sarvam STT is active.
+- **Autonomous goals & proactive mode:** Persistent goals in `/tasks.json` (`src/agent_tasks.cpp`), reminders/routines/quiet hours in `/reminders.json` (`src/proactive.cpp`), and closed-loop action verification/retry in `src/agent.cpp`.
+- **ESP-NOW remote devices & scenes:** Remote device control (`relay` configured in `src/remote_devices.cpp`) with retries/ACK and the `<<ALL_OFF>>` scene (`src/scenes.cpp`).
 
 ## Conversation memory
 
