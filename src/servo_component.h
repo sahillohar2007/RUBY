@@ -27,7 +27,7 @@
 // is built from this value at startup (see servo_component.cpp), so the
 // example in the LLM's prompt always matches reality instead of silently
 // drifting from a hardcoded example pin.
-#define DEFAULT_SERVO_PIN 11
+#define DEFAULT_SERVO_PIN 18
 
 extern const char* SERVO_PROMPT_FRAGMENT;
 

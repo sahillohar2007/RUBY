@@ -17,7 +17,9 @@ static const int RESERVED_PINS[] = {
   4, 5, 6,                    // INMP441 mic (I2S_NUM_0: WS, SCK, SD)
   15, 16, 17,                 // MAX98357A speaker (I2S_NUM_1: BCLK, LRC, DIN)
   9,                          // push-to-talk button
-  14                          // listening indicator LED (firmware only)
+  14,                         // listening indicator LED (firmware only)
+  7, 10, 11, 12, 13, 21,     // TFT and shared SPI bus
+  38, 39, 40, 47              // touch controller, reserved SD CS, TFT reset
 };
 static const int RESERVED_PINS_COUNT = sizeof(RESERVED_PINS) / sizeof(RESERVED_PINS[0]);
 
@@ -68,7 +70,7 @@ String getReservedPinsPromptText() {
     text += String(RESERVED_PINS[i]);
     if (i < RESERVED_PINS_COUNT - 1) text += ", ";
   }
-  text += " are reserved for the audio pipeline, button, and listening LED — never target these pins.\n";
+  text += " are reserved for built-in firmware peripherals — never target these pins.\n";
   return text;
 }
 

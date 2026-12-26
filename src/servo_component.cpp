@@ -7,14 +7,8 @@
 #include "hardware_registry.h"
 #include <ESP32Servo.h>
 
-// Built as a String (not a string literal) specifically so DEFAULT_SERVO_PIN
-// is interpolated in — this is what fixes the "servo is wired to 11 but the
-// model keeps targeting 12" bug. The old version used "12" as a throwaway
-// example pin number in every tag example, and the small/fast Groq model
-// (temp 0.3, meant to be literal) latched onto that example as if it were
-// the actual wiring whenever the user's own phrasing didn't name a pin
-// ("move the servo to 90 degrees"). Now the example pin IS the real default,
-// and the prompt says so explicitly instead of leaving it implicit.
+// Build this prompt from DEFAULT_SERVO_PIN so the examples always match the
+// configured wiring, including when the default changes to avoid a pin conflict.
 static String buildServoPromptFragment() {
   String p = String(DEFAULT_SERVO_PIN);
   String s;
@@ -132,8 +126,8 @@ static void parseIntArgs(const String& args, int& a1, int& a2, int& a3) {
 }
 
 void servoInit() {
-  // Reserve LEDC timers 0..1 (channels 0..3) for ESP32Servo; timers 2..3
-  // (channels 4..7) stay free for gpio_plain PWM/tone so frequencies never clash.
+  // Reserve LEDC timers 0..1 (channels 0..3) for ESP32Servo. GPIO PWM/tone
+  // uses timer 2 (channels 4..5); timer 3 (channels 6..7) drives the TFT BL.
   ESP32PWM::allocateTimer(0);
   ESP32PWM::allocateTimer(1);
 }

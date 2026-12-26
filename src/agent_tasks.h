@@ -16,6 +16,7 @@ AgentTaskIntent agentTaskIntent(const String& text);
 void   agentTasksBegin();                  // load /tasks.json after LittleFS is mounted
 void   agentTasksClear();                  // kill switch: forget goal
 bool   agentTasksHasGoal();
+void   agentTasksGetProgress(uint8_t& done, uint8_t& total);
 String agentTasksStatusText();             // spoken status from persisted state
 String agentTasksStart(const String& goalText);     // Planner call -> persisted plan
 String agentSanitizeReply(String reply);            // strip invalid/reserved-pin tags

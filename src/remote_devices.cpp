@@ -80,6 +80,12 @@ bool remoteSet(const String& name, bool on, String& detail) {
   return false;
 }
 
+int remoteState(const String& name) {
+  for (int i = 0; i < DEVICE_COUNT; i++)
+    if (name.equalsIgnoreCase(devices[i].name)) return devices[i].state;
+  return -1;
+}
+
 String remoteAllOff() {
   String failed = "";
   for (int i = 0; i < DEVICE_COUNT; i++)

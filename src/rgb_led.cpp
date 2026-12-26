@@ -101,6 +101,13 @@ void rgbGetLastColor(uint8_t& r, uint8_t& g, uint8_t& b) {
   rgbUnlock();
 }
 
+uint8_t rgbGetBrightness() {
+  rgbLock();
+  uint8_t value = brightness;
+  rgbUnlock();
+  return value;
+}
+
 bool rgbIsOn() {
   rgbLock();
   bool on = isOn;

@@ -46,6 +46,7 @@
 #include "agent_tasks.h"
 #include "groq_client.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
+#include "display_hud.h"
 #include <lordSahil-project-1_inferencing.h>
 #include <time.h>
 // Phase 5 (speed + barge-in) switches:
@@ -458,7 +459,7 @@ static inline void setListeningLed(bool on) { digitalWrite(LISTEN_LED_PIN, on ? 
 // ---------------- Wake word ("Hey Ruby") + command capture settings ----------------
 #define WAKE_WORD_ENABLED     1       // set to 0 to go back to button-only
 #define WAKE_LABEL            "ruby"
-#define WAKE_THRESHOLD        0.10f   // raise if it false-triggers, lower if it misses you
+#define WAKE_THRESHOLD        0.17f   // raise if it false-triggers, lower if it misses you
 #define WAKE_HITS_REQUIRED    1       // consecutive 250 ms slices above threshold
 #define WAKE_SAMPLE_SHIFT     14      // same 32->16 bit shift as recordWhileHeld()
 #define WAKE_DEBUG_SCORES     1       // 1 = print hey_ruby score every slice (for tuning)
@@ -632,6 +633,7 @@ void setup() {
     while (1) delay(1000);
   }
 
+  displayHudBegin();
   setupWiFi();
   remoteBegin();      // ESP-NOW link to slave boards
   struct tm timeInfo;
@@ -748,6 +750,7 @@ static bool wakeScoreOnce(float& scoreOut) {
     return false;
   }
   scoreOut = res.classification[wakeLabelIdx].value;
+  displayHudSetWakeScore(scoreOut);
   return true;
 }
 
@@ -1658,6 +1661,19 @@ void speakWithSarvamTTS(const String& text) {
 
 static bool followUpActive = false;   // true = Ruby is in a conversation, listening without "Hey Ruby"
 
+int rubyLongTermFactCount() { return ltmCount; }
+int rubyLongTermFactMax() { return LTM_MAX_FACTS; }
+bool rubyUsesGroqStt() { return sttUseGroq; }
+void rubySetGroqStt(bool useGroq) { sttUseGroq = useGroq; }
+void rubyStopSpeaking() { stopSpeechNow(); }
+void rubyResetSession() {
+  stopSpeechNow();
+  memoryClear();
+  followUpActive = false;
+  resumeWakeWordListening();
+  displayHudSetTranscript("Say Hey Ruby, or hold the button.", "I'll show the last exchange here.");
+}
+
 // Short sign-offs end the conversation (Ruby still answers them first)
 static bool isEndPhrase(String t) {
   t.toLowerCase();
@@ -1688,6 +1704,29 @@ static String composeProactive(const ProactiveEvent& ev) {
 }
 
 void loop() {
+  displayHudTick();
+  bool touchTalk = displayHudTakeTalkRequest();
+  bool touchStop = displayHudTakeStopRequest();
+  bool touchReset = displayHudTakeResetRequest();
+  if (touchReset) {
+    rubyResetSession();
+  } else if (touchStop) {
+    rubyStopSpeaking();
+    followUpActive = false;
+    resumeWakeWordListening();
+  }
+
+  // Keep HUD in sync with playback without stomping LISTENING/THINKING states
+  // set later in this loop (record/STT/LLM block, so no intermediate redraw).
+  static bool wasSpeechPlaying = false;
+  const bool nowSpeaking = speechPlaying();
+  if (nowSpeaking) {
+    displayHudSetState(RubyState::SPEAKING);
+  } else if (wasSpeechPlaying) {
+    displayHudSetState(RubyState::IDLE);
+  }
+  wasSpeechPlaying = nowSpeaking;
+
   bool buttonPressed = (digitalRead(BUTTON_PIN) == LOW);
   bool bargeIn = false;
 
@@ -1728,7 +1767,8 @@ void loop() {
       return;
     }
   }
-  bool wakeTriggered = !bargeIn && !buttonPressed && !followUpActive && listenForWakeWord();   // blocks ~250 ms while listening
+  bool wakeTriggered = touchTalk ||
+                       (!bargeIn && !buttonPressed && !followUpActive && listenForWakeWord());   // blocks ~250 ms while listening
   bool inFollowUp    = !buttonPressed && followUpActive;
 
   if (buttonPressed || wakeTriggered || inFollowUp) {
@@ -1738,31 +1778,41 @@ void loop() {
     if (buttonPressed) {
       followUpActive = false;
       setListeningLed(true);
+      displayHudSetState(RubyState::LISTENING);
       recordWhileHeld();
       setListeningLed(false);
     } else if (inFollowUp) {
       delay(FOLLOWUP_SETTLE_MS);                   // let the echo of Ruby's own voice die down
       setListeningLed(true);
+      displayHudSetState(RubyState::LISTENING);
       recordUntilSilence(FOLLOWUP_WINDOW_MS);
       setListeningLed(false);
     } else {
       setListeningLed(true);
+      displayHudSetState(RubyState::LISTENING);
       recordUntilSilence(VAD_NO_SPEECH_TIMEOUT_MS);
       setListeningLed(false);
     }
 
     if (samplesRecorded > SAMPLE_RATE / 4) {   // ignore accidental taps < 0.25s
+      displayHudSetState(RubyState::THINKING);
       unsigned long sttStart = millis();
       String transcript = sendToSTT();
       unsigned long sttMs = millis() - sttStart;
       Serial.printf("[TIMING] STT: %lu ms\n", sttMs);
+      displayHudSetTiming((uint16_t)min(sttMs, 65535UL), 0);
 
       if (transcript.length() > 0) {
+        displayHudSetTranscript(transcript, "");
         unsigned long groqStart = millis();
         String reply = askRuby(transcript);
         unsigned long groqMs = millis() - groqStart;
         Serial.printf("[TIMING] Groq: %lu ms\n", groqMs);
+        displayHudSetTiming((uint16_t)min(sttMs, 65535UL),
+                            (uint16_t)min(groqMs, 65535UL));
+        displayHudSetTranscript(transcript, reply);
 
+        displayHudSetState(RubyState::SPEAKING);
         speakWithSarvamTTS(reply);
         Serial.printf("[TIMING] Time to speech: %lu ms (playback runs in background)\n", sttMs + groqMs);
 
@@ -1783,6 +1833,7 @@ void loop() {
     if (!followUpActive) {
       Serial.println("Back to waiting for 'Hey Ruby'.");
       resumeWakeWordListening();   // flush mic + reset wake-word state
+      displayHudSetState(RubyState::IDLE);
     }
   }
 }

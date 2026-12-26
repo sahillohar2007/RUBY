@@ -40,6 +40,7 @@ void rgbSetBrightness(uint8_t brightness0to255);      // scales the remembered c
 // query) see the currently remembered color without duplicating state.
 // ----------------------------------------------------------------------------
 void rgbGetLastColor(uint8_t& r, uint8_t& g, uint8_t& b);
+uint8_t rgbGetBrightness();
 
 // Whether the LED is currently lit (false = off, regardless of remembered color).
 bool rgbIsOn();

@@ -20,6 +20,25 @@ static bool clockOk(time_t now) { return now > 1700000000; }
 
 int proactiveWakeMinute() { return wakeMin; }
 
+int proactiveReminderCount() { return remCount; }
+
+bool proactiveReminderAt(int index, time_t& due, String& text) {
+  if (index < 0 || index >= remCount) return false;
+  due = rem[index].due;
+  text = rem[index].text;
+  return true;
+}
+
+bool proactiveRoutineEnabled(uint8_t index) {
+  switch (index) {
+    case 0: return morningOn;
+    case 1: return waterOn;
+    case 2: return nightOn;
+    case 3: return nudgeOn;
+    default: return false;
+  }
+}
+
 static void save() {
   JsonDocument doc;
   JsonArray arr = doc["r"].to<JsonArray>();

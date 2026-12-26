@@ -11,21 +11,52 @@
 #include "esp32-hal-ledc.h"
 
 namespace {
-// Reserve LEDC channels 4..7 (timers 2..3) for plain GPIO PWM/tone so they
-// never share a timer with ESP32Servo (which uses timers 0..1 / channels 0..3).
+// Channels 4..5 share one timer for GPIO PWM/tone; channels 6..7 share the
+// TFT backlight timer, and channels 0..3 belong to ESP32Servo.
 constexpr uint8_t FIRST_GPIO_LEDC_CHANNEL = 4;
-constexpr uint8_t GPIO_LEDC_CHANNEL_COUNT = 4;
+constexpr uint8_t GPIO_LEDC_CHANNEL_COUNT = 2;
 int8_t ledcChannelByPin[48];
-uint8_t nextLedcChannel = 0;
+int8_t pinByLedcChannel[GPIO_LEDC_CHANNEL_COUNT] = {};
+uint32_t gpioLedcFrequency = 0;
 
 bool ensureLedcChannel(uint8_t pin, uint32_t frequency, uint8_t& channelOut) {
   if (pin >= sizeof(ledcChannelByPin)) return false;
-  int8_t& channel = ledcChannelByPin[pin];
-  if (channel < 0) {
-    channel = static_cast<int8_t>(FIRST_GPIO_LEDC_CHANNEL + (nextLedcChannel++ % GPIO_LEDC_CHANNEL_COUNT));
-    ledcAttachPin(pin, channel);
+  int8_t channel = ledcChannelByPin[pin];
+  int8_t slot = channel < 0 ? -1 : channel - FIRST_GPIO_LEDC_CHANNEL;
+
+  if (gpioLedcFrequency && frequency != gpioLedcFrequency) {
+    bool otherPinUsesTimer = false;
+    for (uint8_t i = 0; i < GPIO_LEDC_CHANNEL_COUNT; i++) {
+      if (pinByLedcChannel[i] >= 0 && pinByLedcChannel[i] != pin) otherPinUsesTimer = true;
+    }
+    if (otherPinUsesTimer) {
+      Serial.printf("GPIO PWM/tone frequency conflict on pin %u; channels 4-5 share one timer\n", pin);
+      return false;
+    }
   }
-  ledcSetup(channel, frequency, 8);
+
+  if (slot < 0) {
+    for (uint8_t i = 0; i < GPIO_LEDC_CHANNEL_COUNT; i++) {
+      if (pinByLedcChannel[i] < 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+      Serial.printf("No free GPIO PWM/tone channel for pin %u\n", pin);
+      return false;
+    }
+    channel = static_cast<int8_t>(FIRST_GPIO_LEDC_CHANNEL + slot);
+  }
+
+  if (!ledcSetup((uint8_t)channel, frequency, 8)) {
+    Serial.printf("LEDC setup failed for GPIO pin %u at %luHz\n",
+                  pin, (unsigned long)frequency);
+    return false;
+  }
+  if (ledcChannelByPin[pin] < 0) {
+    ledcAttachPin(pin, (uint8_t)channel);
+    ledcChannelByPin[pin] = channel;
+    pinByLedcChannel[slot] = pin;
+  }
+  gpioLedcFrequency = frequency;
   channelOut = static_cast<uint8_t>(channel);
   return true;
 }
@@ -140,6 +171,8 @@ static int parseSeqArgs(const String& args, int& pin, SeqStep* steps, int maxSte
 void gpioInit() {
   // Plain pins are pinMode()'d on first use; initialize the legacy LEDC table.
   for (int8_t& channel : ledcChannelByPin) channel = -1;
+  for (int8_t& pin : pinByLedcChannel) pin = -1;
+  gpioLedcFrequency = 0;
 }
 
 bool gpioExecute(const String& op, const String& args, String& detail) {
@@ -263,7 +296,7 @@ bool gpioExecute(const String& op, const String& args, String& detail) {
     } else {
       uint8_t channel = 0;
       if (!ensureLedcChannel(static_cast<uint8_t>(a1), 5000, channel)) {
-        detail = "PWM is not supported on pin " + String(a1);
+        detail = "no compatible PWM channel is available for pin " + String(a1);
         return false;
       }
       ledcWrite(channel, duty);
@@ -277,7 +310,7 @@ bool gpioExecute(const String& op, const String& args, String& detail) {
     int ms = (a3 > 0 && a3 <= 5000) ? a3 : 300;
     uint8_t channel = 0;
     if (!ensureLedcChannel(static_cast<uint8_t>(a1), static_cast<uint32_t>(freq), channel)) {
-      detail = "tone is not supported on pin " + String(a1);
+      detail = "no compatible tone channel is available for pin " + String(a1);
       return false;
     }
     ledcWrite(channel, 128);   // ~50% duty square wave

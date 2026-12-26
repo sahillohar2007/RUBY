@@ -57,7 +57,7 @@ String buildActionDescriptions();
 // ----------------------------------------------------------------------------
 // Reserved pins — hard-blocked across ALL components, no matter what the LLM
 // asks for. Enforced here (not just described in the prompt) so a bad model
-// output can never step on the audio pipeline or button wiring.
+// output can never step on firmware-owned hardware wiring.
 // ----------------------------------------------------------------------------
 bool isPinReserved(int pin);
 

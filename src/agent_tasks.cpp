@@ -106,6 +106,15 @@ void agentTasksClear() {
 
 bool agentTasksHasGoal() { return goal.active && goal.count > 0; }
 
+void agentTasksGetProgress(uint8_t& done, uint8_t& total) {
+  done = 0;
+  total = (uint8_t)goal.count;
+  for (int i = 0; i < goal.count; i++) {
+    if (goal.steps[i].state == AgentStepState::Done ||
+        goal.steps[i].state == AgentStepState::Skipped) done++;
+  }
+}
+
 // ----------------------------------------------------------------------------
 // Deterministic intents (short phrases, checked before any model call)
 // ----------------------------------------------------------------------------

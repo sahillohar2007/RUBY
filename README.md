@@ -17,7 +17,10 @@ The default environment targets an ESP32-S3 board with **OPI PSRAM**, because th
 | Push-to-talk button | 9 | Button connects GPIO9 to GND; internal pull-up enabled |
 | Listening indicator LED | 14 | Firmware-only indicator (reserved) |
 | Onboard RGB LED | 48 | One WS2812 pixel |
-| Default servo pin | 11 | Servo component fallback pin |
+| Default servo pin | 18 | Servo component fallback pin; GPIO 11 is TFT MOSI |
+| TFT SPI | 10, 11, 12, 21, 47 | ST7789 CS, MOSI, SCK, D/C, reset |
+| Touch controller | 13, 38, 39 | Shared SPI MISO, XPT2046 CS, active-low IRQ |
+| TFT backlight | 7 | PWM output |
 
 ## Credentials
 
@@ -57,6 +60,7 @@ The original component separation is preserved: hardware registration, GPIO disp
 - **STT/LLM routing:** Groq `whisper-large-v3-turbo` STT primary with Sarvam `saaras:v4` transliteration fallback, deterministic routing (device / Tavily web search / goal / status / stop), and role-based LLM failover (`Converser`, `Planner`, `Reviewer`, `Proactive`) in `src/groq_client.cpp`. Note that Groq Whisper returns text without a language code, so `detectedLanguageCode` defaults to `en-IN` unless Sarvam STT is active.
 - **Autonomous goals & proactive mode:** Persistent goals in `/tasks.json` (`src/agent_tasks.cpp`), reminders/routines/quiet hours in `/reminders.json` (`src/proactive.cpp`), and closed-loop action verification/retry in `src/agent.cpp`.
 - **ESP-NOW remote devices & scenes:** Remote device control (`relay` configured in `src/remote_devices.cpp`) with retries/ACK and the `<<ALL_OFF>>` scene (`src/scenes.cpp`).
+- **Touchscreen HUD:** The 240x320 ST7789/XPT2046 display provides Home, Chat, Devices, Reminders, and System views. It reads live assistant, network, memory, reminder, goal, LED, relay, and servo state; supported touch controls operate the corresponding Ruby features.
 
 ## Conversation memory
 
@@ -78,3 +82,7 @@ On first boot, `LittleFS.begin(true)` formats the filesystem if it cannot be mou
 ## Important runtime checks
 
 Before flashing, verify that the physical board really has PSRAM and that the selected board definition matches its flash/PSRAM wiring. Verify the listed GPIO assignments against the assembled hardware, especially GPIO 9, GPIO 48, and the I2S pins. Check that the partition table includes a LittleFS partition so long-term facts can be saved; if the mount fails, `ltmLoad()` logs the problem and the device continues without saved facts. The firmware still uses the legacy `driver/i2s.h` API and should therefore be tested on the selected Arduino-ESP32 version with the actual microphone and amplifier connected.
+
+The display pin mapping in `include/display_config.h` is reserved from voice-driven GPIO actions. The default servo pin is GPIO 18 to avoid the display's MOSI connection on GPIO 11.
+
+The TFT backlight uses LEDC timer 3. GPIO PWM/tone uses the two channels on timer 2, so up to two GPIO pins may use PWM/tone at a time and must share one frequency; excess or conflicting requests are reported instead of being allowed to alter the display backlight.
