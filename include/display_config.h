@@ -9,6 +9,7 @@
 // ---------------------------------------------------------------------------
 
 // Shared SPI bus (Ruby-safe; note Ruby's DEFAULT_SERVO_PIN must move off 11)
+// GPIO 1 is reserved for the LDR ambient light sensor (ADC1_CH0, read-only).
 static constexpr int PIN_SPI_SCK  = 12;  // TFT SCK / T_CLK
 static constexpr int PIN_SPI_MOSI = 11;  // TFT MOSI / T_DIN
 static constexpr int PIN_SPI_MISO = 13;  // TFT MISO / T_DO

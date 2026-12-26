@@ -47,6 +47,7 @@
 #include "groq_client.h"
 #include "rgb_led.h"   // for rgbGetStatusText() — lets the LLM answer "what color is it" from live state
 #include "display_hud.h"
+#include "ldr_sensor.h"
 #include <lordSahil-project-1_inferencing.h>
 #include <time.h>
 // Phase 5 (speed + barge-in) switches:
@@ -634,6 +635,7 @@ void setup() {
   }
 
   displayHudBegin();
+  ldrBegin();
   setupWiFi();
   remoteBegin();      // ESP-NOW link to slave boards
   struct tm timeInfo;
@@ -1303,6 +1305,7 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
     "normally like any knowledgeable assistant would, in your usual 1-3 short spoken sentences.\n" +
     RUBY_PERSONALITY +
     deviceBlock +
+    ldrContextText() +   // always available, even on conversational (device=0) turns
     getTimePromptText() + getLongTermMemoryPromptText() + proactivePromptText() +
     "For questions that are not about hardware, just answer directly with no hardware tags.\n" + searchRules + memoryRules +
     "The user's message below is a Romanized (Latin-script) transliteration of speech that "
@@ -1691,7 +1694,8 @@ static String composeProactive(const ProactiveEvent& ev) {
   JsonObject sys = messages.add<JsonObject>();
   sys["role"] = "system";
   sys["content"] = "You are Ruby, a voice assistant speaking first, unprompted. " + getTimePromptText() +
-                   getLongTermMemoryPromptText() + RUBY_PERSONALITY + "Reply with one short spoken sentence in " +
+                   getLongTermMemoryPromptText() + ldrContextText() + RUBY_PERSONALITY +
+                   "Reply with one short spoken sentence in " +
                    languageName(detectedLanguageCode) +
                    ", in its native script, with no tags, markdown or emojis. Vary your wording.";
   JsonObject user = messages.add<JsonObject>();
@@ -1704,6 +1708,7 @@ static String composeProactive(const ProactiveEvent& ev) {
 }
 
 void loop() {
+  ldrUpdate();
   displayHudTick();
   bool touchTalk = displayHudTakeTalkRequest();
   bool touchStop = displayHudTakeStopRequest();

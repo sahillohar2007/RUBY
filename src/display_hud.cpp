@@ -14,6 +14,7 @@
 #include "agent_tasks.h"
 #include "proactive.h"
 #include "schedule_logic.h"
+#include "ldr_sensor.h"
 
 extern int rubyLongTermFactCount();
 extern int rubyLongTermFactMax();
@@ -67,6 +68,8 @@ struct HudState {
   uint8_t servoAngle = 90;
   bool servoKnown = false;
   uint8_t blBrightness = BL_BRIGHTNESS_DEF;
+  bool ldrReady = false;
+  uint8_t ldrPercent = 0;
 
   bool goalActive = false;
   uint8_t goalDone = 0;
@@ -169,6 +172,8 @@ static uint8_t activeReminderCount() {
 static bool refreshHudData() {
   HudState previous = hud;
   hud.wifiOnline = WiFi.status() == WL_CONNECTED;
+  hud.ldrReady = ldrIsReady();
+  hud.ldrPercent = ldrPercent();
   hud.useGroqStt = rubyUsesGroqStt();
   hud.memCount = (uint8_t)rubyLongTermFactCount();
   hud.memMax = (uint8_t)rubyLongTermFactMax();
@@ -225,6 +230,8 @@ static bool refreshHudData() {
   }
 
   bool changed = previous.wifiOnline != hud.wifiOnline ||
+                 previous.ldrReady != hud.ldrReady ||
+                 previous.ldrPercent != hud.ldrPercent ||
                  previous.useGroqStt != hud.useGroqStt ||
                  previous.memCount != hud.memCount ||
                  previous.memMax != hud.memMax ||
@@ -403,6 +410,8 @@ static void handleSerialCommands() {
       hud.tab = HudTab::REMIND; redrawAll();
     } else if (c == 's' || c == 'S') {
       hud.tab = HudTab::SYSTEM; redrawAll();
+    } else if (c == 'l' || c == 'L') {
+      ldrPrintStatus();
     }
   }
 }
@@ -1076,6 +1085,47 @@ static void drawWakeMeter() {
   tft.print(wbuf);
 }
 
+static void drawSystemDiagnostics(bool dynamicOnly) {
+  uint32_t heapPct = (ESP.getHeapSize() > 0) ? (ESP.getFreeHeap() * 100 / ESP.getHeapSize()) : 0;
+  float psramMb = ESP.getFreePsram() / (1024.0f * 1024.0f);
+  char b1[16], b2[16], b3[16], b4[16], b5[16];
+  snprintf(b1, sizeof(b1), "%lu%% FREE", (unsigned long)heapPct);
+  snprintf(b2, sizeof(b2), "%.1f MB", psramMb);
+  snprintf(b3, sizeof(b3), "%u / %u", hud.memCount, hud.memMax);
+  char quietHours[16];
+  snprintf(quietHours, sizeof(quietHours), "%02d:%02d-%02d:%02d",
+           NIGHT_MIN / 60, NIGHT_MIN % 60,
+           proactiveWakeMinute() / 60, proactiveWakeMinute() % 60);
+  if (hud.ldrReady) {
+    snprintf(b4, sizeof(b4), "%u%% %s", (unsigned)hud.ldrPercent, ldrLabel());
+    snprintf(b5, sizeof(b5), "%u/4095", (unsigned)ldrRaw());
+  } else {
+    strlcpy(b4, "--", sizeof(b4));
+    strlcpy(b5, "--", sizeof(b5));
+  }
+
+  const char* titles[6] = { "RAM", "PSRAM", "QUIET", "MEM", "LIGHT", "LDR ADC" };
+  const char* vals[6]   = { b1, b2, quietHours, b3, b4, b5 };
+  for (int i = 0; i < 6; i++) {
+    int16_t tx = 8 + (i % 2) * 114;
+    int16_t ty = 166 + (i / 2) * 22;
+    if (!dynamicOnly) {
+      drawChamferRect(tft, tx, ty, 110, 20, 3, COL_CYAN_DIM, COL_PANEL);
+      tft.setTextSize(1);
+      tft.setTextColor(COL_MUTED);
+      tft.setCursor(tx + 4, ty + 6);
+      tft.print(titles[i]);
+    } else {
+      // Clear value area only, then redraw value text (no flicker).
+      tft.fillRect(tx + 38, ty + 3, 70, 14, COL_PANEL);
+    }
+    tft.setTextSize(1);
+    tft.setTextColor(i == 4 ? COL_CYAN : COL_TEXT);
+    tft.setCursor(tx + 40, ty + 6);
+    tft.print(vals[i]);
+  }
+}
+
 static void drawSystemDynamic() {
   // Update only live diagnostics/wake meter (avoids full-screen redraw flicker).
   tft.fillRect(196, 100, 36, 10, COL_BG);
@@ -1087,29 +1137,7 @@ static void drawSystemDynamic() {
   tft.print(blBuf);
 
   drawWakeMeter();
-
-  uint32_t heapPct = (ESP.getHeapSize() > 0) ? (ESP.getFreeHeap() * 100 / ESP.getHeapSize()) : 0;
-  float psramMb = ESP.getFreePsram() / (1024.0f * 1024.0f);
-  char b1[16], b2[16], b3[16];
-  snprintf(b1, sizeof(b1), "%lu%% FREE", (unsigned long)heapPct);
-  snprintf(b2, sizeof(b2), "%.1f MB", psramMb);
-  snprintf(b3, sizeof(b3), "%u / %u", hud.memCount, hud.memMax);
-  char quietHours[16];
-  snprintf(quietHours, sizeof(quietHours), "%02d:%02d-%02d:%02d",
-           NIGHT_MIN / 60, NIGHT_MIN % 60,
-           proactiveWakeMinute() / 60, proactiveWakeMinute() % 60);
-
-  const char* vals[4] = { b1, b2, quietHours, b3 };
-  for (int i = 0; i < 4; i++) {
-    int16_t tx = 8 + (i % 2) * 114;
-    int16_t ty = 172 + (i / 2) * 28;
-    // Clear value area only, then redraw value text.
-    tft.fillRect(tx + 42, ty + 4, 62, 16, COL_PANEL);
-    tft.setTextSize(1);
-    tft.setTextColor(COL_TEXT);
-    tft.setCursor(tx + 44, ty + 8);
-    tft.print(vals[i]);
-  }
+  drawSystemDiagnostics(true);
 }
 
 static void drawSystemScreen() {
@@ -1150,35 +1178,12 @@ static void drawSystemScreen() {
   tft.print("WAKE WORD");
   drawWakeMeter();
 
-  // 2x2 Diagnostics (real heap & PSRAM!)
-  uint32_t heapPct = (ESP.getHeapSize() > 0) ? (ESP.getFreeHeap() * 100 / ESP.getHeapSize()) : 0;
-  float psramMb = ESP.getFreePsram() / (1024.0f * 1024.0f);
-  char b1[16], b2[16], b3[16];
-  snprintf(b1, sizeof(b1), "%lu%% FREE", (unsigned long)heapPct);
-  snprintf(b2, sizeof(b2), "%.1f MB", psramMb);
-  snprintf(b3, sizeof(b3), "%u / %u", hud.memCount, hud.memMax);
-  char quietHours[16];
-  snprintf(quietHours, sizeof(quietHours), "%02d:%02d-%02d:%02d",
-           NIGHT_MIN / 60, NIGHT_MIN % 60,
-           proactiveWakeMinute() / 60, proactiveWakeMinute() % 60);
-
-  const char* titles[4] = { "RAM", "PSRAM", "QUIET", "MEM" };
-  const char* vals[4]   = { b1, b2, quietHours, b3 };
-  for (int i = 0; i < 4; i++) {
-    int16_t tx = 8 + (i % 2) * 114;
-    int16_t ty = 172 + (i / 2) * 28;
-    drawChamferRect(tft, tx, ty, 110, 24, 3, COL_CYAN_DIM, COL_PANEL);
-    tft.setTextColor(COL_MUTED);
-    tft.setCursor(tx + 6, ty + 8);
-    tft.print(titles[i]);
-    tft.setTextColor(COL_TEXT);
-    tft.setCursor(tx + 44, ty + 8);
-    tft.print(vals[i]);
-  }
+  // Diagnostics (real heap, PSRAM, LDR ambient light)
+  drawSystemDiagnostics(false);
 
   // Stop & Reset button
-  drawChamferRect(tft, 8, 232, 224, 34, 6, COL_RUBY, COL_RED_BG);
-  drawCenteredText(tft, "STOP & RESET", 120, 245, 1, COL_TEXT);
+  drawChamferRect(tft, 8, 238, 224, 30, 6, COL_RUBY, COL_RED_BG);
+  drawCenteredText(tft, "STOP & RESET", 120, 248, 1, COL_TEXT);
 }
 
 static void redrawAll() {
@@ -1355,7 +1360,7 @@ static void handleTouch(int16_t tx, int16_t ty) {
         uint8_t v = (uint8_t)constrain((tx - 10) * 255 / 220, 15, 255);
         setBacklight(v);
         drawSystemScreen();
-      } else if (hit(tx, ty, 8, 232, 224, 34)) {
+      } else if (hit(tx, ty, 8, 238, 224, 30)) {
         stopRequested = true;
         resetRequested = true;
       }

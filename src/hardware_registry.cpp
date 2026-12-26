@@ -19,7 +19,8 @@ static const int RESERVED_PINS[] = {
   9,                          // push-to-talk button
   14,                         // listening indicator LED (firmware only)
   7, 10, 11, 12, 13, 21,     // TFT and shared SPI bus
-  38, 39, 40, 47              // touch controller, reserved SD CS, TFT reset
+  38, 39, 40, 47,             // touch controller, reserved SD CS, TFT reset
+  1                           // LDR ambient light sensor (ADC1_CH0, read-only)
 };
 static const int RESERVED_PINS_COUNT = sizeof(RESERVED_PINS) / sizeof(RESERVED_PINS[0]);
 
