@@ -38,6 +38,13 @@
 #include "freertos/task.h"
 #include "freertos/ringbuf.h"
 #include "secrets.h"
+
+#ifndef OPENWEATHER_API_KEY
+#define OPENWEATHER_API_KEY ""
+#endif
+#ifndef OPENWEATHER_LOCATION
+#define OPENWEATHER_LOCATION ""
+#endif
 #include "hardware_registry.h"
 #include "proactive.h"
 #include "remote_devices.h"
@@ -616,6 +623,7 @@ void setupSpeaker() {
 }
 
 static void ltmLoad();   // defined with the long-term memory helpers below
+static void maybeRefreshWeather();
 
 void setup() {
   Serial.begin(115200);
@@ -640,6 +648,7 @@ void setup() {
   remoteBegin();      // ESP-NOW link to slave boards
   struct tm timeInfo;
   Serial.println(getLocalTime(&timeInfo, 8000) ? "Clock synced." : "Clock not synced yet (will keep trying).");
+  maybeRefreshWeather();   // initial current temperature for the HUD
   setupMic();
   setupSpeaker();
   setupHardware();
@@ -1343,6 +1352,137 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
   return reply;
 }
 
+static bool isWeatherQuery(const String& text) {
+  String t = text;
+  t.toLowerCase();
+  const char* words[] = {"weather", "forecast", "temperature", "rain", "raining", "humidity",
+    "sunny", "cloudy", "wind", "hot outside", "cold outside"};
+  for (const char* w : words) if (t.indexOf(w) >= 0) return true;
+  return false;
+}
+
+static String urlEncodeSpaces(const String& in) {
+  String out = "";
+  for (int i = 0; i < (int)in.length(); i++) {
+    char c = in.charAt(i);
+    if (c == ' ') out += "%20";
+    else out += c;
+  }
+  return out;
+}
+
+static String extractWeatherLocation(const String& userText) {
+  // 1) explicit "in/at/for <place>" in the utterance
+  String t = userText;
+  t.replace("?", " "); t.replace(",", " "); t.replace(".", " ");
+  String low = t; low.toLowerCase();
+  const char* markers[] = {" in ", " at ", " for ", " of "};
+  for (const char* m : markers) {
+    int pos = low.indexOf(m);
+    if (pos >= 0) {
+      String loc = t.substring(pos + strlen(m));
+      loc.trim();
+      // cut trailing filler like "today/now/please/right now"
+      String ll = loc; ll.toLowerCase();
+      const char* stops[] = {" today", " tomorrow", " right now", " now", " please", " currently"};
+      for (const char* s : stops) { int sp = ll.indexOf(s); if (sp > 0) { loc = loc.substring(0, sp); ll = ll.substring(0, sp); } }
+      loc.trim();
+      if (loc.length() >= 2 && loc.length() <= 40) return loc;
+    }
+  }
+  // 2) saved long-term memory fact (e.g. "lives in Pune")
+  const char* prefixes[] = {"lives in ", "city is ", "location is ", "from ", "live in "};
+  for (int i = 0; i < ltmCount; i++) {
+    String f = ltmFacts[i];
+    String fl = f; fl.toLowerCase();
+    for (const char* p : prefixes) {
+      int pos = fl.indexOf(p);
+      if (pos >= 0) {
+        String loc = f.substring(pos + strlen(p));
+        loc.trim();
+        if (loc.length() > 0) return loc;
+      }
+    }
+  }
+  // 3) compile-time default
+  return String(OPENWEATHER_LOCATION);
+}
+
+static float gWeatherTempC = NAN;
+static unsigned long gWeatherLastMs = 0;
+static char gWeatherCity[24] = "";
+static const unsigned long WEATHER_REFRESH_MS = 10UL * 60UL * 1000UL;
+
+float rubyWeatherTempC() { return gWeatherTempC; }
+const char* rubyWeatherCity() { return gWeatherCity; }
+bool rubyWeatherReady() { return !isnan(gWeatherTempC); }
+
+static String fetchOpenWeather(const String& location) {
+  if (String(OPENWEATHER_API_KEY).length() == 0) {
+    Serial.println("[weather] OPENWEATHER_API_KEY not set");
+    return "";
+  }
+  String loc = location;
+  loc.trim();
+  if (loc.length() == 0) {
+    Serial.println("[weather] No location (say 'weather in <city>' or set OPENWEATHER_LOCATION)");
+    return "";
+  }
+
+  String url = String("https://api.openweathermap.org/data/2.5/weather?q=") +
+               urlEncodeSpaces(loc) + "&appid=" + OPENWEATHER_API_KEY + "&units=metric";
+  HTTPClient http;
+  http.begin(url);
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+
+  String out = "";
+  int code = http.GET();
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      const char* name = doc["name"] | loc.c_str();
+      const char* country = doc["sys"]["country"] | "";
+      const char* desc = doc["weather"][0]["description"] | "unknown";
+      float temp = doc["main"]["temp"] | NAN;
+      float feels = doc["main"]["feels_like"] | NAN;
+      int humidity = doc["main"]["humidity"] | -1;
+      float wind = doc["wind"]["speed"] | NAN;
+      if (!isnan(temp)) {
+        gWeatherTempC = temp;
+        strlcpy(gWeatherCity, name, sizeof(gWeatherCity));
+        gWeatherLastMs = millis();
+      }
+      char buf[320];
+      snprintf(buf, sizeof(buf),
+               "Current weather in %s%s%s: %s, %.1f C (feels like %.1f C), humidity %d%%, wind %.1f m/s.",
+               name, (country && country[0]) ? ", " : "", (country && country[0]) ? country : "",
+               desc, temp, feels, humidity, wind);
+      out = String(buf);
+      Serial.println("[weather] " + out);
+    } else {
+      Serial.println("[weather] JSON parse failed");
+    }
+  } else {
+    Serial.printf("[weather] HTTP error: %d\n", code);
+    if (code == 404) out = "WEATHER_NOT_FOUND";
+  }
+  http.end();
+  return out;
+}
+
+static void maybeRefreshWeather() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (String(OPENWEATHER_API_KEY).length() == 0) return;
+  String loc = String(OPENWEATHER_LOCATION);
+  loc.trim();
+  if (loc.length() == 0) return; // no default; will refresh on a voice weather query
+  unsigned long now = millis();
+  if (gWeatherLastMs != 0 && (now - gWeatherLastMs) < WEATHER_REFRESH_MS) return;
+  Serial.println(String("[weather] refreshing: ") + loc);
+  fetchOpenWeather(loc);
+}
+
 String webSearch(const String& query) {
   HTTPClient http;
   http.begin("https://api.tavily.com/search");
@@ -1425,23 +1565,6 @@ static bool needsWebSearch(const String& text) {
 static String buildSearchQuery(const String& userText) {
   String q = userText;
   q.trim();
-  String low = q;
-  low.toLowerCase();
-  if (low.indexOf("weather") >= 0 || low.indexOf("forecast") >= 0) {
-    const char* prefixes[] = {"lives in ", "city is ", "location is ", "from "};
-    for (int i = 0; i < ltmCount; i++) {
-      String f = ltmFacts[i];
-      f.toLowerCase();
-      for (const char* p : prefixes) {
-        int pos = f.indexOf(p);
-        if (pos >= 0) {
-          String loc = ltmFacts[i].substring(pos + strlen(p));
-          loc.trim();
-          if (loc.length() > 0) { q += " " + loc; return q; }
-        }
-      }
-    }
-  }
   return q;
 }
 
@@ -1505,7 +1628,22 @@ String askRuby(const String& userText) {
     return "I can't control pin " + String(reservedPinAsked) + " because it's a reserved pin.";
   }
   String searchContext = "";
-  if (!needDevice && needsWebSearch(userText)) {
+  if (!needDevice && isWeatherQuery(userText)) {
+    String loc = extractWeatherLocation(userText);
+    Serial.println(String("[weather] location: ") + (loc.length() ? loc : String("(none)")));
+    String wx = fetchOpenWeather(loc);
+    if (wx == "WEATHER_NOT_FOUND") {
+      return "I couldn't find weather for " + (loc.length() ? loc : String("that location")) + ". Try saying the city name.";
+    } else if (wx.length() > 0) {
+      searchContext = "Live weather data (OpenWeather): " + wx;
+    } else {
+      // No key / no location / network issue: fall back to Tavily so it still answers.
+      String query = buildSearchQuery(userText);
+      Serial.println("Web search (weather fallback): " + query);
+      String results = webSearch(query);
+      searchContext = results.length() > 0 ? results : String("NO_RESULTS");
+    }
+  } else if (!needDevice && needsWebSearch(userText)) {
     String query = buildSearchQuery(userText);
     Serial.println("Web search: " + query);
     String results = webSearch(query);
@@ -1750,6 +1888,9 @@ void loop() {
     }
   }
 #endif
+
+  // Periodic temperature refresh (10 min) while idle, for the HUD tile.
+  if (!speechPlaying() && !buttonPressed && !followUpActive) maybeRefreshWeather();
 
   // Goal-driven tick runs only while idle, before proactive chatter.
   if (!buttonPressed && !followUpActive) {

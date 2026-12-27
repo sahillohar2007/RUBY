@@ -22,6 +22,7 @@ extern bool rubyUsesGroqStt();
 extern void rubySetGroqStt(bool useGroq);
 extern void rubyStopSpeaking();
 extern void rubyResetSession();
+extern float rubyWeatherTempC();
 
 Adafruit_ST7789 tft(PIN_TFT_CS, PIN_TFT_DC, PIN_TFT_RST);
 XPT2046_Touchscreen ts(PIN_TOUCH_CS, PIN_TOUCH_IRQ);
@@ -75,6 +76,7 @@ struct HudState {
   uint8_t blBrightness = BL_BRIGHTNESS_DEF;
   bool ldrReady = false;
   uint8_t ldrPercent = 0;
+  float weatherTempC = NAN;
 
   bool goalActive = false;
   uint8_t goalDone = 0;
@@ -195,6 +197,7 @@ static bool refreshHudData() {
   hud.wifiOnline = WiFi.status() == WL_CONNECTED;
   hud.ldrReady = ldrIsReady();
   hud.ldrPercent = ldrPercent();
+  hud.weatherTempC = rubyWeatherTempC();
   hud.useGroqStt = rubyUsesGroqStt();
   hud.memCount = (uint8_t)rubyLongTermFactCount();
   hud.memMax = (uint8_t)rubyLongTermFactMax();
@@ -259,9 +262,12 @@ static bool refreshHudData() {
     strlcpy(hud.dateText, "NO CLOCK", sizeof(hud.dateText));
   }
 
+  bool tempChanged = (isnan(previous.weatherTempC) != isnan(hud.weatherTempC)) ||
+                     (!isnan(hud.weatherTempC) && fabsf(previous.weatherTempC - hud.weatherTempC) >= 0.5f);
   bool changed = previous.wifiOnline != hud.wifiOnline ||
                  previous.ldrReady != hud.ldrReady ||
                  previous.ldrPercent != hud.ldrPercent ||
+                 tempChanged ||
                  previous.useGroqStt != hud.useGroqStt ||
                  previous.memCount != hud.memCount ||
                  previous.memMax != hud.memMax ||
@@ -771,14 +777,14 @@ static void drawHomeMetrics() {
   int16_t mfill = hud.memMax ? ((w - 12) * hud.memCount) / hud.memMax : 0;
   tft.fillRect(xs[1] + 6, y + 29, mfill, 4, 0x07F3);
 
-  // Card 3: TEMP (real ESP32-S3 die temperature!)
-  float tempC = temperatureRead();
+  // Card 3: TEMP (current outdoor temperature from OpenWeather)
+  bool tempOk = !isnan(hud.weatherTempC);
   char tbuf[10];
-  if (tempC < 0 || tempC > 120) strlcpy(tbuf, "--", sizeof(tbuf));
-  else snprintf(tbuf, sizeof(tbuf), "%.0fC", tempC);
+  if (!tempOk) strlcpy(tbuf, "--", sizeof(tbuf));
+  else snprintf(tbuf, sizeof(tbuf), "%.0fC", hud.weatherTempC);
   drawChamferRect(tft, xs[2], y, w, h, 4, COL_BORDER, COL_PANEL);
   drawCenteredText(tft, "TEMP", xs[2] + w / 2, y + 5, 1, COL_MUTED);
-  drawCenteredText(tft, tbuf, xs[2] + w / 2, y + 19, 1, COL_TEXT);
+  drawCenteredText(tft, tbuf, xs[2] + w / 2, y + 19, 1, tempOk ? COL_TEXT : COL_MUTED);
 
   // Card 4: WI-FI
   drawChamferRect(tft, xs[3], y, w, h, 4, COL_BORDER, COL_PANEL);

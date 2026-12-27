@@ -76,7 +76,7 @@ uint8_t ldrPercent(){ return ldrPct; }
 const char* ldrLabel() {
   if (!ldrReady) return "unknown";
   if (ldrPct < 25) return "dark";
-  if (ldrPct < 65) return "dim";
+  if (ldrPct < 60) return "dim";
   return "bright";
 }
 
