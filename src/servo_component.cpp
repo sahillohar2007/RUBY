@@ -14,11 +14,9 @@ static String buildServoPromptFragment() {
   String s;
   s += "The servo is wired to pin " + p + ". If the user doesn't name a pin (\"move the servo\", "
        "\"turn it to 90 degrees\"), use pin " + p + " — do not guess a different pin number.\n";
-  s += "<<SERVO:attach:PIN>> - attaches a servo on PIN so it can be controlled. ALWAYS send this BEFORE the first "
-       "write/writeus on a new PIN in the same reply if it hasn't been attached yet, e.g. <<SERVO:attach:" + p + ">>\n";
-  s += "<<SERVO:write:PIN:ANGLE>> - moves an attached servo on PIN to ANGLE degrees (0-180), e.g. <<SERVO:write:" + p + ":90>>\n";
-  s += "<<SERVO:writeus:PIN:US>> - moves an attached servo on PIN to a raw pulse width in microseconds (advanced, usually 1000-2000), e.g. <<SERVO:writeus:" + p + ":1500>>\n";
-  s += "<<SERVO:detach:PIN>> - releases the servo on PIN, e.g. <<SERVO:detach:" + p + ">>\n";
+  s += "Use ruby_action servo_attach before servo_write or servo_write_microseconds if the servo is not attached. "
+       "servo_write takes an angle from 0 to 180; servo_write_microseconds takes a pulse width in microseconds. "
+       "Use servo_detach to release the pin.\n";
   return s;
 }
 static String servoPromptBuffer = buildServoPromptFragment();   // built once at static-init time

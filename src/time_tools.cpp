@@ -682,10 +682,9 @@ String timeToolsStopwatchUi(const char* action) {
 
 String timeToolsPromptText() {
   return "TIME TOOLS: Alarms, countdown timers and a stopwatch are handled on-device. "
-         "Use <<ALARM:HH:MM|label>> or <<ALARM:HH:MM|label|daily>>, <<ALARM_CANCEL:HH:MM>> or "
-         "<<ALARM_CANCEL:all>>, <<TIMER:5m|label>> (s/m/h), <<TIMER_CANCEL:all>>, and "
-         "<<STOPWATCH:start|stop|lap|reset>> only when the user asks for one of these. "
-         "Use 24-hour time for alarms.\n";
+         "Use alarm_set (hour, minute, daily, name), alarm_cancel (target time or all), "
+         "timer_set (duration and name), timer_cancel (one-based timer number or all), and "
+         "stopwatch (start/stop/lap/reset) only when the user asks for one. Use 24-hour alarm times.\n";
 }
 
 void timeToolsHandleSerial(const String& line) {

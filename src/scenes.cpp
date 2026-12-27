@@ -30,7 +30,7 @@ String scenesProcessTags(const String& in) {
 }
 
 String scenesPromptText() {
-  return "TURN EVERYTHING OFF: when the user asks to turn off everything, all devices or all lights, include only "
-         "<<ALL_OFF>> plus one short confirmation. It switches off the onboard LED and every remote device, so do "
-         "not add separate GPIO or REMOTE tags for it. If they name specific devices, use the normal tags instead.\n";
+  return "TURN EVERYTHING OFF: when the user asks to turn off everything, all devices or all lights, call only "
+         "all_off and give one short confirmation. It switches off the onboard LED and every remote device; do "
+         "not add separate GPIO or remote_set calls for it. If they name specific devices, use their normal actions.\n";
 }

@@ -9,7 +9,7 @@ void timeToolsBegin();                                  // load /time_tools.json
 bool timeToolsHandleUtterance(const String& text, String& reply);  // deterministic voice commands
 bool timeToolsTick(String& spokenOut);                  // fire due alarms/timers (call when idle)
 String timeToolsProcessTag(const String& body);         // ALARM:, TIMER:, STOPWATCH:, *_CANCEL:
-String timeToolsPromptText();                           // tag docs for the LLM
+String timeToolsPromptText();                           // function-tool guidance for the LLM
 String timeToolsHudLine();                              // compact status line
 int    timeToolsActiveCount();                          // active alarms + timers + running stopwatch
 int    timeToolsAlarmCount();

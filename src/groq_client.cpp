@@ -16,11 +16,9 @@
 #define HOLD_MINUTE_MS  (60UL * 1000UL)
 #define MAX_ATTEMPTS    6
 
-// Groq free-tier developer chat models (Dec 2026): qwen/qwen3.8-27b,
-// openai/gpt-oss-120b, openai/gpt-oss-20b. qwen is the only one that reliably
-// emits literal <<TAG>> syntax; gpt-oss can emit native tool-call blocks on
-// tag-like syntax (HTTP 400 tool_use_failed), so it is never the Planner or
-// Reviewer primary. Llama 3.1 8B / 3.3 70B are Enterprise-only now.
+// Groq developer chat models (Dec 2026). Action-capable requests include the
+// ruby_action function schema; model output is validated before dispatch.
+// Llama 3.1 8B / 3.3 70B are Enterprise-only now.
 struct RoleConfig {
   const char* model;
   const char* reasoning;
@@ -181,7 +179,62 @@ static String recoverFailedGeneration(const String& errBody) {
   return gen;
 }
 
-String llmComplete(LlmRole role, JsonDocument& req, int maxCompletionTokens, float temperature) {
+static bool addRubyActionTool(JsonDocument& req) {
+  static const char actionToolJson[] =
+    "{\"type\":\"function\",\"function\":{\"name\":\"ruby_action\","
+    "\"description\":\"Perform one validated Ruby device, reminder, memory, or time-tool action.\","
+    "\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,"
+    "\"properties\":{"
+    "\"action\":{\"type\":\"string\",\"enum\":["
+    "\"gpio_write\",\"gpio_pulse\",\"gpio_blink_start\",\"gpio_blink_stop\",\"gpio_pwm\","
+    "\"gpio_tone\",\"gpio_read\",\"gpio_analog_read\",\"rgb_sequence_start\",\"rgb_sequence_stop\","
+    "\"rgb_set_color\",\"servo_attach\",\"servo_write\",\"servo_write_microseconds\",\"servo_detach\","
+    "\"remote_set\",\"all_off\",\"reminder_set\",\"reminder_cancel\",\"routine_set\",\"wake_time_set\","
+    "\"suggestion_set\",\"alarm_set\",\"alarm_cancel\",\"timer_set\",\"timer_cancel\",\"stopwatch\","
+    "\"remember\",\"forget\",\"forget_all\"]},"
+    "\"pin\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":48},"
+    "\"state\":{\"type\":\"boolean\"},"
+    "\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},"
+    "\"interval_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60000},"
+    "\"duty\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
+    "\"frequency_hz\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20000},"
+    "\"duration_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60000},"
+    "\"red\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
+    "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
+    "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
+    "\"sequence\":{\"type\":\"string\",\"maxLength\":128},"
+    "\"name\":{\"type\":\"string\",\"maxLength\":24},"
+    "\"angle\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":180},"
+    "\"microseconds\":{\"type\":\"integer\",\"minimum\":400,\"maximum\":2600},"
+    "\"when\":{\"type\":\"string\",\"maxLength\":24},"
+    "\"text\":{\"type\":\"string\",\"maxLength\":100},"
+    "\"hour\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":23},"
+    "\"minute\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":59},"
+    "\"daily\":{\"type\":\"boolean\"},"
+    "\"duration\":{\"type\":\"string\",\"maxLength\":20},"
+    "\"target\":{\"type\":\"string\",\"maxLength\":24},"
+    "\"enabled\":{\"type\":\"boolean\"},"
+    "\"command\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"lap\",\"reset\"]},"
+    "\"fact\":{\"type\":\"string\",\"maxLength\":120},"
+    "\"keyword\":{\"type\":\"string\",\"maxLength\":80}"
+    "},\"required\":[\"action\"]}}}";
+  JsonDocument doc;
+  if (deserializeJson(doc, actionToolJson)) return false;
+  JsonArray tools = req["tools"].to<JsonArray>();
+  tools.add(doc.as<JsonVariantConst>());
+  req["tool_choice"] = "auto";
+  return true;
+}
+
+static String llmCompleteInternal(LlmRole role, JsonDocument& req, int maxCompletionTokens,
+                                  float temperature, String* toolCallsJson) {
+  if (toolCallsJson) {
+    *toolCallsJson = "[]";
+    if (!addRubyActionTool(req)) {
+      Serial.println("[llm] failed to construct action tool schema");
+      return "";
+    }
+  }
   expireRole(role);
   Serial.printf("[llm:%s] requesting\n", roleName(role));
 
@@ -215,6 +268,33 @@ String llmComplete(LlmRole role, JsonDocument& req, int maxCompletionTokens, flo
       JsonDocument doc;
       if (!deserializeJson(doc, response)) {
         String reply = doc["choices"][0]["message"]["content"] | "";
+        JsonArrayConst calls = doc["choices"][0]["message"]["tool_calls"].as<JsonArrayConst>();
+        if (toolCallsJson && !calls.isNull() && calls.size()) {
+          JsonDocument normalized;
+          JsonArray out = normalized.to<JsonArray>();
+          for (JsonObjectConst call : calls) {
+            JsonObject item = out.add<JsonObject>();
+            item["name"] = call["function"]["name"] | "";
+            JsonVariantConst args = call["function"]["arguments"];
+            if (args.is<const char*>()) {
+              JsonDocument parsedArgs;
+              if (!deserializeJson(parsedArgs, args.as<const char*>())) {
+                item["arguments"].set(parsedArgs.as<JsonVariantConst>());
+              } else {
+                item["arguments"] = args.as<const char*>();
+              }
+            } else {
+              item["arguments"].set(args);
+            }
+          }
+          toolCallsJson->clear();
+          serializeJson(out, *toolCallsJson);
+        }
+        if (toolCallsJson &&
+            String(doc["choices"][0]["finish_reason"] | "") == "tool_calls" &&
+            (calls.isNull() || calls.size() == 0)) {
+          *toolCallsJson = "[{}]";
+        }
         reply.trim();
         return reply;
       }
@@ -231,6 +311,15 @@ String llmComplete(LlmRole role, JsonDocument& req, int maxCompletionTokens, flo
     return "";
   }
   return "";
+}
+
+String llmComplete(LlmRole role, JsonDocument& req, int maxCompletionTokens, float temperature) {
+  return llmCompleteInternal(role, req, maxCompletionTokens, temperature, nullptr);
+}
+
+String llmCompleteWithActions(LlmRole role, JsonDocument& req, int maxCompletionTokens,
+                              String& toolCallsJson, float temperature) {
+  return llmCompleteInternal(role, req, maxCompletionTokens, temperature, &toolCallsJson);
 }
 
 String llmComplete(LlmRole role, const String& systemPrompt, const String& userText,

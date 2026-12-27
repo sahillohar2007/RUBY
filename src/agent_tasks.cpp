@@ -3,7 +3,7 @@
 // autonomous tick that advances validated steps.
 //
 // Role split (see groq_client.cpp):
-//   Planner  (qwen3.8-27b)  - goal -> literal <<TAG>> steps
+//   Planner  - goal -> validated ruby_action steps
 //   Reviewer (qwen3.8-27b)  - repair a failed step
 //   Converser/Proactive     - ordinary chat and status wording
 // Status is built deterministically from /tasks.json; no model call for it.
@@ -157,33 +157,16 @@ AgentTaskIntent agentTaskIntent(const String& text) {
 }
 
 // ----------------------------------------------------------------------------
-// Tag helpers
-// ----------------------------------------------------------------------------
-static int extractTags(const String& text, String* out, int max) {
-  int n = 0, i = 0;
-  while (i < (int)text.length() && n < max) {
-    int s = text.indexOf("<<", i);
-    int e = s < 0 ? -1 : text.indexOf(">>", s + 2);
-    if (e < 0) break;
-    out[n++] = text.substring(s + 2, e);
-    i = e + 2;
-  }
-  return n;
-}
-
-// Removes invented tags and tags targeting reserved pins so they can neither
-// execute nor be spoken. All valid catalog tags pass through to agentFinish().
+// Model-provided markup is never executable; only validated tool calls are
+// converted into the internal action representation.
 String agentSanitizeReply(String reply) {
   String out = "";
   int i = 0;
   while (i < (int)reply.length()) {
     int s = reply.indexOf("<<", i);
     int e = s < 0 ? -1 : reply.indexOf(">>", s + 2);
-    if (e < 0) { out += reply.substring(i); break; }
+    if (e < 0) break;
     out += reply.substring(i, s);
-    String body = reply.substring(s + 2, e);
-    body.trim();
-    if (agentClassifyTag(body) == AgentTagClass::Allowed) out += reply.substring(s, e + 2);
     i = e + 2;
   }
   out.trim();
@@ -191,22 +174,16 @@ String agentSanitizeReply(String reply) {
 }
 
 // ----------------------------------------------------------------------------
-// Goal creation: Planner emits literal tags, code validates and persists them.
+// Goal creation: Planner emits native ruby_action calls, code validates and persists them.
 // ----------------------------------------------------------------------------
 static String plannerPrompt() {
-  return String("You are Ruby's action planner. Convert the user's high-level goal into a short "
-    "sequence of at most 12 literal action tags that Ruby can execute autonomously. "
-    "Output ONLY the tags, one per line, with no prose, no numbering and no markdown. "
-    "Every tag must be copied exactly from the catalog below — never invent tag names such as "
-    "rgb_led_set_color or set_timer. For future reminders use <<REMIND:...>>, for memory use "
-    "<<REMEMBER:...>>. If a goal needs a physical action, emit the exact hardware tag for it. "
-    "Only emit tags the user's goal actually asks for.\n" +
+  return String("You are Ruby's action planner. Convert the user's high-level goal into at most 12 "
+    "ruby_action function calls that Ruby can execute autonomously. Use only actions and typed arguments "
+    "from the function schema. Do not output markup or invent actions. Only call actions the user's goal asks for.\n" +
     getTimePromptText() + getLongTermMemoryPromptText() +
-    "ACTION TAG CATALOG:\n" +
-    buildActionDescriptions() + getReservedPinsPromptText() + rgbGetStatusText() +
+    agentActionPromptText() + getReservedPinsPromptText() + rgbGetStatusText() +
     remotePromptText() + scenesPromptText() + proactivePromptText() +
-    "Reply in " + languageName(detectedLanguageCode) + " only inside reminder or memory tag values; "
-    "the tags themselves stay in English.\n");
+    "Use English in argument values where they identify devices, commands, labels, or stored facts.\n");
 }
 
 String agentTasksStart(const String& goalText) {
@@ -215,16 +192,30 @@ String agentTasksStart(const String& goalText) {
   if (!cleanGoal.length()) return "I didn't catch the goal.";
 
   Serial.println("[tasks] planning goal: " + cleanGoal);
-  String plan = llmComplete(LlmRole::Planner, plannerPrompt(), cleanGoal, 420, 0.1f);
-  String tags[AGENT_MAX_GOAL_STEPS];
-  int n = extractTags(plan, tags, AGENT_MAX_GOAL_STEPS);
+  JsonDocument req;
+  JsonArray messages = req["messages"].to<JsonArray>();
+  JsonObject sys = messages.add<JsonObject>();
+  sys["role"] = "system";
+  sys["content"] = plannerPrompt();
+  JsonObject user = messages.add<JsonObject>();
+  user["role"] = "user";
+  user["content"] = cleanGoal;
+  String calls;
+  llmCompleteWithActions(LlmRole::Planner, req, 420, calls, 0.1f);
+  String actions[AGENT_MAX_GOAL_STEPS];
+  int n = 0;
+  String decodeError;
+  if (!agentDecodeToolCalls(calls, actions, AGENT_MAX_GOAL_STEPS, n, decodeError)) {
+    Serial.println("[tasks] rejected planner actions: " + decodeError);
+    return "I couldn't make a safe plan for that goal.";
+  }
 
   goal.text = cleanGoal;
   goal.active = false;
   goal.retries = 0;
   goal.count = 0;
   for (int i = 0; i < n; i++) {
-    String t = tags[i];
+    String t = actions[i];
     t.trim();
     if (agentClassifyTag(t) != AgentTagClass::Allowed) continue;
     goal.steps[goal.count].tag = t;
@@ -233,7 +224,7 @@ String agentTasksStart(const String& goalText) {
     if (goal.count >= AGENT_MAX_GOAL_STEPS) break;
   }
   if (!goal.count) {
-    Serial.println("[tasks] planner produced no valid tags.");
+    Serial.println("[tasks] planner produced no valid actions.");
     return "I couldn't turn that into any actions I can safely do.";
   }
   goal.active = true;
@@ -291,18 +282,27 @@ static String reviewFailedStep(const String& tag, const String& report) {
   JsonObject sys = messages.add<JsonObject>();
   sys["role"] = "system";
   sys["content"] =
-    "You are Ruby's action reviewer. A planned step failed. Reply with ONE corrected literal "
-    "<<TAG>> from the catalog below, or exactly GIVE_UP. Never invent tag names, never output "
-    "prose, and never repeat the failed tag unchanged.\n" +
-    buildActionDescriptions() + getReservedPinsPromptText() + rgbGetStatusText() +
+    "You are Ruby's action reviewer. A planned step failed. Call ruby_action once with a corrected "
+    "action from the schema, or reply exactly GIVE_UP with no tool call. Never invent actions or "
+    "repeat the failed action unchanged.\n" +
+    agentActionPromptText() + getReservedPinsPromptText() + rgbGetStatusText() +
     remotePromptText() + scenesPromptText() + proactivePromptText();
   JsonObject user = messages.add<JsonObject>();
   user["role"] = "user";
-  user["content"] = String("Goal: ") + goal.text + "\nPlanned tag: <<" + tag +
-                    ">>\nWhat happened:\n" + report;
-  String reply = llmComplete(LlmRole::Reviewer, req, 120, 0.1f);
+  user["content"] = String("Goal: ") + goal.text + "\nPlanned action: " + tag +
+                    "\nWhat happened:\n" + report;
+  String calls;
+  String reply = llmCompleteWithActions(LlmRole::Reviewer, req, 120, calls, 0.1f);
   reply.trim();
-  return reply == "GIVE_UP" ? String("") : reply;
+  if (reply == "GIVE_UP") return "";
+  String actions[1];
+  int count = 0;
+  String error;
+  if (!agentDecodeToolCalls(calls, actions, 1, count, error) || count != 1) {
+    if (error.length()) Serial.println("[tasks] rejected reviewer action: " + error);
+    return "";
+  }
+  return "<<" + actions[0] + ">>";
 }
 
 static bool executeGoalStep(int idx, String& spokenOut) {

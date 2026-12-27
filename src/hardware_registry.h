@@ -6,9 +6,9 @@
 // Instead of one big file with hardcoded if/else chains for every peripheral,
 // each hardware type lives in its own component (its own .h/.cpp pair) and
 // registers itself here with:
-//   - a tag namespace  ("GPIO", "SERVO", ...)
-//   - a prompt fragment describing its own tags to the LLM
-//   - an execute() function that handles its own tags
+//   - an internal action namespace ("GPIO", "SERVO", ...)
+//   - a prompt fragment describing its structured actions
+//   - an execute() function that handles its internal action representation
 //   - an init() function called once at boot
 //
 // parseAndExecuteActions() below no longer knows anything about specific
@@ -35,7 +35,7 @@ typedef void (*InitFn)();
 typedef void (*ActionResultFn)(const String& what, bool ok, const String& detail, void* ctx);
 
 struct HardwareComponent {
-  const char* tagNamespace;     // e.g. "GPIO" — tags look like <<GPIO:op:args>>
+  const char* tagNamespace;     // internal compatibility namespace, e.g. "GPIO"
   const char* promptFragment;   // description pasted into the LLM system prompt
   ExecuteFn   execute;          // handles a parsed (op, args) pair. NULL if this
                                  // component has no tags of its own (e.g. RGB,
@@ -80,9 +80,8 @@ String getReservedPinsPromptText();
 void setupHardware();
 
 // ----------------------------------------------------------------------------
-// Scans the reply for every registered component's tags (e.g. <<GPIO:...>>,
-// <<SERVO:...>>), dispatches each to that component's execute(),
-// and returns the reply with all tags stripped so TTS doesn't speak them.
+// Internal compatibility dispatcher for persisted action steps. New model
+// output is decoded from ruby_action tool calls before reaching this function.
 // ----------------------------------------------------------------------------
 String parseAndExecuteActions(const String& reply);
 

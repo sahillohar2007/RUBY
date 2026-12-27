@@ -549,9 +549,8 @@ static const char* const SUGGEST_KEYS[] = {
 String suggestionsPromptText() {
   String p = "CONTEXT SUGGESTIONS: You sometimes speak first with a short weather precaution or a question "
              "before turning a lamp on/off. Never switch a relay without the user's explicit consent. "
-             "Only when the user explicitly asks to stop or restart these suggestions, use "
-             "<<SUGGEST:name|off>> or <<SUGGEST:name|on>>, where name is umbrella, hot_advice, dark_lamp, "
-             "late_lamp, weather_change, or all.\n";
+             "Only when the user explicitly asks to stop or restart these suggestions, call suggestion_set "
+             "with name umbrella, hot_advice, dark_lamp, late_lamp, weather_change, or all, and an enabled boolean.\n";
   if (offCount) {
     p += "Disabled suggestions: ";
     for (int i = 0; i < offCount; i++) p += String(offKeys[i]) + (i + 1 < offCount ? ", " : "");

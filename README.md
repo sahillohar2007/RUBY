@@ -69,6 +69,7 @@ The original component separation is preserved: hardware registration, GPIO disp
 
 - **Wake word & barge-in:** On-device Edge Impulse keyword spotting (`"ruby"`) with energy-based VAD command capture, 15 s follow-up window, and streaming TTS playback (`WavStreamPlayer`) with barge-in.
 - **STT/LLM routing:** Groq `whisper-large-v3-turbo` STT primary with Sarvam `saaras:v4` transliteration fallback, deterministic routing (device / Tavily web search / goal / status / stop), and role-based LLM failover (`Converser`, `Planner`, `Reviewer`, `Proactive`) in `src/groq_client.cpp`. Note that Groq Whisper returns text without a language code, so `detectedLanguageCode` defaults to `en-IN` unless Sarvam STT is active.
+- **Structured actions:** Action-capable LLM requests use the native `ruby_action` function tool. Its JSON arguments are checked for allowed fields, types, ranges, reserved pins, and supported action names before execution; invalid batches are rejected as a whole. Internal compatibility with saved goal steps does not expose the legacy tag syntax to the model.
 - **Autonomous goals & proactive mode:** Persistent goals in `/tasks.json` (`src/agent_tasks.cpp`), reminders/routines/quiet hours in `/reminders.json` (`src/proactive.cpp`), and closed-loop action verification/retry in `src/agent.cpp`.
 - **ESP-NOW remote devices & scenes:** Name-based multi-relay registry with retries/ACK (`src/remote_devices.cpp`) and the `<<ALL_OFF>>` scene (`src/scenes.cpp`). Built-in defaults are `lamp` ("Desk Lamp") and `charger` ("Charger") on one slave board; see "Remote relays" below for adding more without recompiling.
 - **Ambient light context:** GPIO 1 LDR (`src/ldr_sensor.cpp`) feeds a read-only light level into the LLM prompt on every turn and into HUD diagnostics. It does not switch relays by itself.
@@ -78,7 +79,7 @@ The original component separation is preserved: hardware registration, GPIO disp
 
 One ESP32 slave board can expose multiple named relay channels over ESP-NOW. Both sides are configured over Serial / NVS or LittleFS — no firmware edits are needed to add relays (up to 8 channels on each side).
 
-Current defaults: `lamp` (GPIO 15, active-low) and `charger` (GPIO 4, active-low), both on slave MAC `B0:CB:D8:E2:22:A4`, Wi-Fi SSID `Sahil`. Voice tags are `<<REMOTE:<name>|on>>` and `<<REMOTE:<name>|off>>`; the HUD DEVICES tab renders the first two devices and shows `+N more via voice` for any extras.
+Current defaults: `lamp` (GPIO 15, active-low) and `charger` (GPIO 4, active-low), both on slave MAC `B0:CB:D8:E2:22:A4`, Wi-Fi SSID `Sahil`. Voice control uses validated `ruby_action` function calls; the HUD DEVICES tab renders the first two devices and shows `+N more via voice` for any extras.
 
 **Slave board** (`relay_slave/`, serial at 115200 baud, COM3) — settings persist in NVS:
 
@@ -127,9 +128,9 @@ Ruby has two separate kinds of memory:
 | Short-term context | RAM (`memTurns`) | Until reset or 5 minutes of silence | Last 6 question/answer pairs, 2000 characters total |
 | Long-term facts | LittleFS file `/memory.json` | Survives reboots | 30 facts, 120 characters each |
 
-Short-term memory replays the most recent exchanges with each Groq request so follow-up questions stay on topic. It is cleared automatically after five minutes of inactivity, and the system prompt tells the model that older messages are context only, so it must not repeat old hardware action tags unless the latest user message asks again.
+Short-term memory replays the most recent exchanges with each Groq request so follow-up questions stay on topic. It is cleared automatically after five minutes of inactivity, and the system prompt tells the model that older messages are context only, so it must not repeat old hardware actions unless the latest user message asks again.
 
-Long-term memory stores short personal facts such as a name, preferences, or daily routine. The model saves them by emitting `<<REMEMBER:short fact>>` in its reply; Ruby writes the file, strips the tag before speech and hardware dispatch, and confirms the change briefly. Other tags such as `<<GPIO:...>>` are left untouched. You can also say things like "remember that I like tea", "forget that", or "forget everything" — these produce `<<FORGET:keyword>>` and `<<FORGET_ALL>>` tags internally. Asked "what do you remember?", Ruby reads the saved facts aloud. The prompt forbids saving passwords, API keys, card numbers, or other secrets.
+Long-term memory stores short personal facts such as a name, preferences, or daily routine. The model uses validated `ruby_action` calls to save or forget facts; Ruby writes changes to the memory file and never executes action markup found in ordinary model text. You can say things like "remember that I like tea", "forget that", or "forget everything". Asked "what do you remember?", Ruby reads the saved facts aloud. The prompt forbids saving passwords, API keys, card numbers, or other secrets.
 
 Short-term resets are only triggered by "new conversation", "start over", or "forget this conversation". The other forget wordings are deliberately handled by long-term memory instead.
 

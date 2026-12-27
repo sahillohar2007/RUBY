@@ -63,28 +63,10 @@ bool ensureLedcChannel(uint8_t pin, uint32_t frequency, uint8_t& channelOut) {
 }
 
 const char* GPIO_PROMPT_FRAGMENT =
-  "<<GPIO:write:PIN:VALUE>> - sets PIN HIGH(1) or LOW(0), e.g. <<GPIO:write:10:1>>\n"
-  "<<GPIO:pulse:PIN:COUNT:MS>> - toggles PIN a FIXED number of COUNT times, MS ms apart, then stops. Use only for a specific count (\"blink 3 times\"). e.g. <<GPIO:pulse:10:3:200>>\n"
-  "<<GPIO:blink_start:PIN:MS>> - starts blinking PIN forever every MS ms, until blink_stop. Use for \"blink until I say stop\" / \"keep blinking\" on a SINGLE color/state. e.g. <<GPIO:blink_start:10:1000>>\n"
-  "<<GPIO:blink_stop:PIN>> - stops continuous blinking (and any running color sequence) on PIN (PIN=0 stops ALL). e.g. <<GPIO:blink_stop:0>>\n"
-  "<<GPIO:pwm:PIN:DUTY>> - sets PWM duty cycle 0-255 on PIN (dimming/motor speed), e.g. <<GPIO:pwm:10:128>>\n"
-  "<<GPIO:tone:PIN:FREQ:MS>> - plays a tone of FREQ Hz on PIN (a buzzer) for MS milliseconds, e.g. <<GPIO:tone:11:1000:300>>\n"
-  "<<GPIO:read:PIN>> - reads digital state of PIN\n"
-  "<<GPIO:analogread:PIN>> - reads analog (ADC) value 0-4095 on PIN\n"
-  "<<GPIO:seq_start:PIN:R,G,B,MS;R,G,B,MS;...>> - RGB LED ONLY (PIN must be 48). Cycles through a LIST of "
-  "colors, each shown for its own MS milliseconds, looping forever until seq_stop. This is the tag for "
-  "'sequence'/'in order'/'then' color requests, and for absolute per-color timing. Up to 8 steps. "
-  "The MS field is optional PER STEP — if omitted, that step uses a default of 500ms. "
-  "Use plain named-color RGB values (red=255,0,0 green=0,255,0 blue=0,0,255 yellow=255,255,0 "
-  "purple=143,0,255 orange=255,140,0 white=255,255,255 off=0,0,0). "
-  "Examples: \"blue, green, red, repeating\" (no timing given -> default 500ms each) -> "
-  "<<GPIO:seq_start:48:0,0,255,500;0,255,0,500;255,0,0,500>> "
-  "\"blink red for 2 sec then green for 1 sec, continuously\" -> "
-  "<<GPIO:seq_start:48:255,0,0,2000;0,255,0,1000>>\n"
-  "<<GPIO:seq_stop:PIN>> - stops a running color sequence on PIN (RGB LED only, PIN=48).\n"
-  "You may include MULTIPLE tags in a single reply if the user asked for multiple actions at once — "
-  "put each tag in its own block, one after another, then a single combined spoken confirmation. "
-  "Example: <<GPIO:write:48:1>> <<GPIO:write:10:1>> Done, both are on now.\n";
+  "GPIO actions use ruby_action: gpio_write sets a pin HIGH/LOW; gpio_pulse toggles for a fixed count "
+  "and stops; gpio_blink_start continues until gpio_blink_stop; gpio_pwm sets duty 0-255; gpio_tone "
+  "plays a finite tone; gpio_read and gpio_analog_read return pin state. RGB sequence actions are only "
+  "for pin 48; provide up to eight semicolon-separated R,G,B,MS steps and stop them with rgb_sequence_stop.\n";
 
 // Splits "10:3:200" into a1=10, a2=3, a3=200. a1 is always the pin.
 static void parseIntArgs(const String& args, int& a1, int& a2, int& a3) {

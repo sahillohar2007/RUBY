@@ -238,13 +238,13 @@ String remoteProcessTags(const String& in) {
 }
 
 String remotePromptText() {
-  String p = "REMOTE DEVICES (ESP-NOW). Switch them only with <<REMOTE:name|on>> or "
-             "<<REMOTE:name|off>>, never with GPIO tags. Use the exact device name. Available:\n";
+  String p = "REMOTE DEVICES (ESP-NOW). Use remote_set with an exact registered name and a boolean state; "
+             "never use GPIO calls for these devices. Available:\n";
   for (int i = 0; i < deviceCount; i++) {
     const char* st = devices[i].state < 0 ? "unknown" : (devices[i].state ? "on" : "off");
     p += String("- ") + devices[i].name + " (" + devices[i].label + ", last known state: " + st + ")\n";
   }
-  p += "If the user asks to turn on/off a remote device by name, use the matching REMOTE tag.\n";
+  p += "If the user asks to turn on/off a remote device by name, use remote_set.\n";
   return p;
 }
 

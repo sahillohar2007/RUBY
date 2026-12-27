@@ -493,13 +493,17 @@ size_t   samplesRecorded = 0;
 #define MEMORY_MAX_CHARS      2000       // total size cap, keeps requests small and fast
 #define MEMORY_IDLE_RESET_MS  300000UL   // forget everything after 5 minutes of silence
 
-struct MemoryTurn { String user; String assistant; };
+struct MemoryTurn { String user; String assistant; bool hardwareAction = false; };
 static MemoryTurn memTurns[MEMORY_MAX_TURNS];
 static int memCount = 0;
 static unsigned long memLastUseMs = 0;
 
 static void memoryClear() {
-  for (int i = 0; i < MEMORY_MAX_TURNS; i++) { memTurns[i].user = ""; memTurns[i].assistant = ""; }
+  for (int i = 0; i < MEMORY_MAX_TURNS; i++) {
+    memTurns[i].user = "";
+    memTurns[i].assistant = "";
+    memTurns[i].hardwareAction = false;
+  }
   memCount = 0;
 }
 
@@ -516,10 +520,11 @@ static void memoryDropOldest() {
   memTurns[memCount].assistant = "";
 }
 
-static void memoryAdd(const String& user, const String& assistant) {
+static void memoryAdd(const String& user, const String& assistant, bool hardwareAction = false) {
   if (memCount == MEMORY_MAX_TURNS) memoryDropOldest();
   memTurns[memCount].user = user;
   memTurns[memCount].assistant = assistant;
+  memTurns[memCount].hardwareAction = hardwareAction;
   memCount++;
   while (memCount > 1 && memoryChars() > MEMORY_MAX_CHARS) memoryDropOldest();
   memLastUseMs = millis();
@@ -1229,11 +1234,6 @@ static bool looksLikeDeviceRequest(const String& userText) {
   return false;
 }
 
-static bool hasHardwareTag(const String& s) {
-  return s.indexOf("<<GPIO:") >= 0 || s.indexOf("<<SERVO:") >= 0 ||
-         s.indexOf("<<REMOTE:") >= 0 || s.indexOf("<<ALL_OFF>>") >= 0;
-}
-
 // A follow-up like "make it blue" needs the hardware prompt even with no command keyword.
 // Only treat the previous hardware turn as context when the new utterance is short and
 // looks like a follow-up, not when it is clearly a new question/search/topic.
@@ -1253,10 +1253,9 @@ static bool looksLikeHardwareFollowUp(const String& userText) {
   return false;
 }
 
-String askGroq(const String& userText, const String& searchContext = "", bool forceDevice = false) {
-  // Routing (hardware / search) is decided deterministically in askRuby() — no
-  // extra LLM round-trip for <<DEVICES>> or <<SEARCH:...>>. Chat uses the fast
-  // Converser role; only turns that can emit hardware tags use the Planner role.
+String askGroq(const String& userText, const String& searchContext, bool forceDevice,
+               String& actionTags, bool& actionValid, bool& didHardwareAction) {
+  // Routing (hardware / search) is decided deterministically in askRuby().
   // Role models, reasoning_effort and failover live in groq_client.cpp.
   JsonDocument req;
   JsonArray messages = req["messages"].to<JsonArray>();
@@ -1277,9 +1276,9 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
   String memoryRules =
     "LONG-TERM MEMORY: The saved facts above persist across reboots. Use them naturally, for example the user's name. "
     "When the user asks you to remember something, or states a lasting personal fact (name, preferences, daily schedule, routines), "
-    "save it by including <<REMEMBER:short fact written in English, e.g. Name is Sahil>> in your reply, and confirm briefly. "
-    "If a new fact replaces an old one, first include <<FORGET:keyword>> for the old one. "
-    "When asked to forget something, use <<FORGET:keyword>>. To forget everything, use <<FORGET_ALL>>. "
+      "call ruby_action with remember and a short fact written in English, then confirm briefly. "
+      "If a new fact replaces an old one, call forget for the old fact first. "
+      "When asked to forget something, call forget with a keyword. To forget everything, call forget_all. "
     "If asked what you remember, read out the saved facts. "
     "Never save passwords, API keys, card numbers or other secrets, and do not save one-off details.\n";
 
@@ -1289,22 +1288,22 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
     Serial.println("Memory cleared after inactivity.");
   }
   bool deviceMode = forceDevice ||
-                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant) && looksLikeHardwareFollowUp(userText)) ||
+                    (memCount > 0 && memTurns[memCount - 1].hardwareAction && looksLikeHardwareFollowUp(userText)) ||
                     looksLikeDeviceRequest(userText);   // follow-up like "make it blue" only when it reads like one
   String deviceBlock;
   if (deviceMode) {
     deviceBlock =
-      "When (and only when) the user actually asks for a hardware action, you can control it using "
-      "these generic action tags:\n" +
-      buildActionDescriptions() + getReservedPinsPromptText() + rgbGetStatusText() +
+      "When (and only when) the user actually asks for a hardware action, use the ruby_action function. "
+        "Available hardware pins:\n" + getReservedPinsPromptText() + rgbGetStatusText() +
       remotePromptText() + scenesPromptText() +
       "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
-      "answer directly from the state info above — do not emit any tags for a pure state question.\n"
-      "Include the exact tag(s) anywhere in your reply when hardware action is needed, then give "
+        "answer directly from the state info above — do not call a tool for a pure state question.\n"
+        "Call ruby_action once for each requested action, then give "
       "a short natural spoken confirmation that mentions everything you did. Only act when the user "
       "actually asked for it, and never invent actions the user didn't request.\n";
   } else {
-    deviceBlock = "Answer directly in plain conversational text; no action tags are needed for this turn.\n";
+      deviceBlock = "Answer directly in plain conversational text; do not call hardware actions unless the user's "
+                    "request clearly requires one. Use memory and time/reminder functions only when explicitly requested.\n";
   }
 
   JsonObject sysMsg = messages.add<JsonObject>();
@@ -1319,7 +1318,8 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
     deviceBlock +
     ldrContextText() +   // always available, even on conversational (device=0) turns
     getTimePromptText() + getLongTermMemoryPromptText() + proactivePromptText() +
-    "For questions that are not about hardware, just answer directly with no hardware tags.\n" + searchRules + memoryRules +
+    agentActionPromptText() + "\nFor questions that are not about hardware, answer directly without calling hardware actions.\n" +
+    searchRules + memoryRules +
     "The user's message below is a Romanized (Latin-script) transliteration of speech that "
     "was detected as " + languageName(detectedLanguageCode) +
     ". Understand it as " + languageName(detectedLanguageCode) + " (or Hinglish if that's what it is), "
@@ -1347,11 +1347,30 @@ String askGroq(const String& userText, const String& searchContext = "", bool fo
 
   LlmRole role = deviceMode ? LlmRole::Planner : LlmRole::Converser;
   Serial.println("Asking Groq...");
-  String reply = llmComplete(role, req, deviceMode ? 220 : 160, 0.7f);
-  // Debug: raw reply (tags still intact) before anything strips/executes them.
-  if (reply.length()) Serial.println("Groq raw reply (before tag stripping): " + reply);
+  String toolCallsJson;
+  String reply = llmCompleteWithActions(role, req, deviceMode ? 220 : 160, toolCallsJson, 0.7f);
+  String decoded[AGENT_MAX_STEPS];
+  int decodedCount = 0;
+  String decodeError;
+  actionValid = agentDecodeToolCalls(toolCallsJson, decoded, AGENT_MAX_STEPS, decodedCount,
+                                     decodeError, deviceMode);
+  if (!actionValid) {
+    Serial.println("[actions] rejected tool call batch: " + decodeError);
+  } else {
+    for (int i = 0; i < decodedCount; i++) {
+      actionTags += "<<" + decoded[i] + ">>";
+    }
+  }
+  if (actionValid) {
+    for (int i = 0; i < decodedCount; i++) {
+      if (decoded[i].startsWith("GPIO:") || decoded[i].startsWith("SERVO:") ||
+          decoded[i].startsWith("REMOTE:") || decoded[i] == "ALL_OFF") {
+        didHardwareAction = true;
+      }
+    }
+  }
 
-  if (reply.length() > 0) memoryAdd(userText, reply);
+  if (reply.length() > 0) memoryAdd(userText, agentSanitizeReply(reply), didHardwareAction);
   return reply;
 }
 
@@ -1686,7 +1705,8 @@ static bool isResetPhrase(String t) {
 }
 
 // One extra model request, used only when an action failed. Returns corrected action tags, or "" to give up.
-static String groqReviewStep(const String& userText, const String& draft, const String& report) {
+static String groqReviewStep(const String& userText, const String& draft, const String& report,
+                             bool allowHardware) {
   JsonDocument req;
   JsonArray messages = req["messages"].to<JsonArray>();
   JsonObject sys = messages.add<JsonObject>();
@@ -1695,17 +1715,28 @@ static String groqReviewStep(const String& userText, const String& draft, const 
     String("You are Ruby, a voice assistant. You just tried to carry out an action for the user and at least one step failed. ") +
     getTimePromptText() +
     "Decide what to do. If trying again or correcting a mistake could help (for example a wrong device name or an unclear "
-    "time), reply with ONLY the corrected action tag(s) for the failed steps, never the steps that already worked. If it "
-    "cannot be fixed, reply with exactly GIVE_UP. Never claim success. These are the action tags you can use:\n" +
-    buildActionDescriptions() + getReservedPinsPromptText() + rgbGetStatusText() +
+    "time), call ruby_action only for corrected failed steps, never steps that already worked. If it cannot be fixed, "
+    "reply with exactly GIVE_UP and make no tool calls. Never claim success. Available actions:\n" +
+    agentActionPromptText() + getReservedPinsPromptText() + rgbGetStatusText() +
     remotePromptText() + scenesPromptText() + proactivePromptText();
   JsonObject user = messages.add<JsonObject>();
   user["role"] = "user";
   user["content"] = String("The user said: \"") + userText + "\"\nYou answered: " + draft +
                     "\nWhat actually happened:\n" + report;
 
-  String reply = llmComplete(LlmRole::Reviewer, req, 160);
-  return reply == "GIVE_UP" ? String("") : reply;
+  String calls;
+  String reply = llmCompleteWithActions(LlmRole::Reviewer, req, 160, calls);
+  if (reply == "GIVE_UP") return "";
+  String actions[AGENT_MAX_STEPS];
+  int count = 0;
+  String error;
+  if (!agentDecodeToolCalls(calls, actions, AGENT_MAX_STEPS, count, error, allowHardware)) {
+    Serial.println("[agent] rejected reviewer actions: " + error);
+    return "";
+  }
+  String result;
+  for (int i = 0; i < count; i++) result += "<<" + actions[i] + ">>";
+  return result;
 }
 
 // Fresh-information questions are routed to Tavily before the single LLM call,
@@ -1787,14 +1818,21 @@ String askRuby(const String& userText) {
   String optOutConfirm;
   if (suggestionsHandleOptOut(userText, optOutConfirm)) return optOutConfirm;
 
-  // Answer to a proactive suggestion? Only a clear yes sends the tagged command.
+  // Answer to a proactive suggestion? Only a clear yes sends its prevalidated action.
   SuggestionReply sugReply = suggestionsEvaluateReply(userText);
   String forcedReply = "";
-  if (sugReply.yes && sugReply.tag.length()) forcedReply = sugReply.confirm + " " + sugReply.tag;
+  String actionTags = "";
+  bool actionValid = true;
+  bool hadHardwareAction = false;
+  if (sugReply.yes && sugReply.tag.length()) {
+    forcedReply = sugReply.confirm;
+    actionTags = sugReply.tag;
+    hadHardwareAction = true;
+  }
 
   // Decide hardware/search routing in code (one LLM call per turn).
   bool needDevice = looksLikeDeviceRequest(userText) ||
-                    (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant) && looksLikeHardwareFollowUp(userText));
+                    (memCount > 0 && memTurns[memCount - 1].hardwareAction && looksLikeHardwareFollowUp(userText));
   int reservedPinAsked = findReservedPinMention(userText);
   if (needDevice && reservedPinAsked >= 0) {
     Serial.printf("[safety] reserved pin %d requested, refusing.\n", reservedPinAsked);
@@ -1829,8 +1867,13 @@ String askRuby(const String& userText) {
     searchContext = results.length() > 0 ? results : String("NO_RESULTS");
   }
   Serial.printf("[route] device=%d search=%d\n", needDevice ? 1 : 0, searchContext.length() ? 1 : 0);
-  String reply = forcedReply.length() ? forcedReply : askGroq(userText, searchContext, needDevice);
-  if (forcedReply.length()) memoryAdd(userText, reply);
+  String reply = forcedReply.length() ? forcedReply
+      : askGroq(userText, searchContext, needDevice, actionTags, actionValid, hadHardwareAction);
+  if (forcedReply.length()) memoryAdd(userText, forcedReply, hadHardwareAction);
+  if (!actionValid) {
+    actionTags = "";
+    reply = "Sorry, I couldn't safely validate that action. Please try again.";
+  }
 
   // Safety: never speak a leftover internal tag (older prompts could emit these).
   reply.replace("<<DEVICES>>", "");
@@ -1842,22 +1885,22 @@ String askRuby(const String& userText) {
   reply.trim();
   if (s2 >= 0 && reply.length() == 0) reply = "Sorry, I could not look that up.";
 
-  // Reject invented tags and reserved-pin targets before execution or speech.
+  // Model text can never trigger actions; only validated tool calls are executed.
   String sanitized = agentSanitizeReply(reply);
   if (needDevice) {
     int reservedPinClaim = findReservedPinMention(reply);
-    bool hadAllowedTag = sanitized.indexOf("<<GPIO:") >= 0 || sanitized.indexOf("<<SERVO:") >= 0 ||
-                         sanitized.indexOf("<<REMOTE:") >= 0 || sanitized.indexOf("<<ALL_OFF>>") >= 0;
-    if (reservedPinClaim >= 0 && !hadAllowedTag) {
+    if (reservedPinClaim >= 0 && !hadHardwareAction) {
       Serial.printf("[safety] blocked hallucinated claim about reserved pin %d.\n", reservedPinClaim);
       sanitized = "I can't control pin " + String(reservedPinClaim) + " because it's a reserved pin.";
     }
   }
   reply = sanitized;
+  if (actionTags.length()) reply += " " + actionTags;
 
   // Run the actions now, check what really happened, and let her fix a failed step before she speaks.
   bool hadFailure = false;
-  if (reply.length() > 0) reply = agentFinish(userText, reply, hadFailure, groqReviewStep);
+  if (reply.length() > 0)
+    reply = agentFinish(userText, reply, hadFailure, groqReviewStep, needDevice);
   if (hadFailure && memCount > 0 && memTurns[memCount - 1].user == userText)
     memTurns[memCount - 1].assistant = reply;   // the first draft claimed success, so correct what she remembers
 
