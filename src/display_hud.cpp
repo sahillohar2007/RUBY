@@ -60,8 +60,12 @@ struct HudState {
 
   bool useGroqStt = true;
   bool wifiOnline = false;
-  bool relayOn = false;
-  bool relayKnown = false;
+  // Remote ESP-NOW devices (name-based registry)
+  static constexpr uint8_t MAX_REMOTE = 8;
+  uint8_t remoteCount = 0;
+  char remoteNames[MAX_REMOTE][16] = {};
+  char remoteLabels[MAX_REMOTE][20] = {};
+  int8_t remoteStates[MAX_REMOTE] = {}; // -1 unknown, 0 off, 1 on
   bool ledOn = false;
   uint8_t ledColorIdx = 5;
   uint8_t ledBrightness = 100;
@@ -196,9 +200,15 @@ static bool refreshHudData() {
     }
   }
 
-  int relayState = remoteState("relay");
-  hud.relayKnown = relayState >= 0;
-  if (hud.relayKnown) hud.relayOn = relayState != 0;
+  hud.remoteCount = (uint8_t)min(remoteCount(), (int)HudState::MAX_REMOTE);
+  for (uint8_t i = 0; i < hud.remoteCount; i++) {
+    strlcpy(hud.remoteNames[i], remoteName(i), sizeof(hud.remoteNames[i]));
+    strlcpy(hud.remoteLabels[i], remoteLabel(i), sizeof(hud.remoteLabels[i]));
+    hud.remoteStates[i] = (int8_t)remoteStateByIndex(i);
+  }
+  for (uint8_t i = hud.remoteCount; i < HudState::MAX_REMOTE; i++) {
+    hud.remoteNames[i][0] = 0; hud.remoteLabels[i][0] = 0; hud.remoteStates[i] = -1;
+  }
 
   int servoAngle = getServoAngle(DEFAULT_SERVO_PIN);
   hud.servoKnown = servoAngle >= 0;
@@ -241,8 +251,7 @@ static bool refreshHudData() {
                  previous.ledOn != hud.ledOn ||
                  previous.ledColorIdx != hud.ledColorIdx ||
                  previous.ledBrightness != hud.ledBrightness ||
-                 previous.relayOn != hud.relayOn ||
-                 previous.relayKnown != hud.relayKnown ||
+                 previous.remoteCount != hud.remoteCount ||
                  previous.servoAngle != hud.servoAngle ||
                  previous.servoKnown != hud.servoKnown ||
                  previous.hour != hud.hour ||
@@ -255,6 +264,10 @@ static bool refreshHudData() {
               strcmp(previous.reminders[i].text, hud.reminders[i].text) != 0;
   }
   for (int i = 0; i < 4; i++) changed = changed || previous.routines[i] != hud.routines[i];
+  for (uint8_t i = 0; i < HudState::MAX_REMOTE; i++) {
+    changed = changed || previous.remoteStates[i] != hud.remoteStates[i] ||
+              strcmp(previous.remoteNames[i], hud.remoteNames[i]) != 0;
+  }
   return changed;
 }
 
@@ -558,9 +571,11 @@ static void drawTopBar() {
   tft.setCursor(150, 14);
   tft.print(hud.useGroqStt ? "GRQ" : "SRV");
 
-  uint16_t rlyCol = hud.relayOn ? COL_GREEN : COL_SLATE;
+  int8_t anyRelay = -1;
+  for (uint8_t i = 0; i < hud.remoteCount; i++) { if (hud.remoteStates[i] > 0) { anyRelay = 1; break; } if (hud.remoteStates[i] == 0 && anyRelay < 0) anyRelay = 0; }
+  uint16_t rlyCol = (anyRelay > 0) ? COL_GREEN : ((anyRelay == 0) ? COL_SLATE : COL_AMBER);
   tft.fillCircle(185, 17, 3, rlyCol);
-  tft.setTextColor(hud.relayOn ? COL_TEXT : COL_MUTED);
+  tft.setTextColor((anyRelay > 0) ? COL_TEXT : COL_MUTED);
   tft.setCursor(191, 14);
   tft.print("RLY");
 
@@ -956,32 +971,35 @@ static void drawDevicesScreen() {
   tft.setCursor(196, 129);
   tft.print(bbuf);
 
-  // Card 2: RELAY (half left)
-  drawChamferRect(tft, 8, 156, 108, 64, 6, hud.relayOn ? COL_GREEN : COL_SLATE, COL_PANEL);
-  tft.setTextColor(COL_TEXT);
-  tft.setCursor(18, 164);
-  tft.print("RELAY");
-  drawChamferRect(tft, 18, 178, 88, 22, 4, hud.relayOn ? COL_GREEN : COL_SLATE,
-                  hud.relayOn ? 0x0100 : COL_BG);
-  drawCenteredText(tft, hud.relayOn ? "ON" : "OFF", 62, 185, 1,
-                   hud.relayOn ? COL_GREEN : COL_MUTED);
-  drawCenteredText(tft, !hud.relayKnown ? "UNKNOWN" : (hud.relayOn ? "ACK OK" : "OFF"),
-                   62, 206, 1, COL_MUTED);
-
-  // Card 3: SERVO (half right)
-  drawChamferRect(tft, 124, 156, 108, 64, 6, COL_BORDER, COL_PANEL);
-  tft.setTextColor(COL_TEXT);
-  tft.setCursor(134, 164);
-  tft.print("SERVO");
-  char sbuf[10];
-  if (hud.servoKnown) snprintf(sbuf, sizeof(sbuf), "%u deg", hud.servoAngle);
-  else strlcpy(sbuf, "OFF", sizeof(sbuf));
-  tft.setTextColor(COL_CYAN);
-  tft.setCursor(180, 164);
-  tft.print(sbuf);
-  drawSlider(134, 184, 88, 10, (uint8_t)((hud.servoAngle * 100) / 180), COL_CYAN);
-  drawCenteredText(tft, hud.servoKnown ? "TAP TO MOVE" : "TAP TO ATTACH",
-                   178, 206, 1, COL_MUTED);
+  // Card 2: Remote devices (name-based; supports N relays on 1 board)
+  uint8_t show = hud.remoteCount > 2 ? 2 : hud.remoteCount;
+  for (uint8_t i = 0; i < 2; i++) {
+    int16_t rx = 8 + i * 116;
+    if (i >= show) {
+      drawChamferRect(tft, rx, 156, 108, 64, 6, COL_SLATE, COL_PANEL);
+      drawCenteredText(tft, i == 0 ? "NO REMOTE" : "ADD MORE", rx + 54, 182, 1, COL_MUTED);
+      continue;
+    }
+    bool known = hud.remoteStates[i] >= 0;
+    bool on = hud.remoteStates[i] > 0;
+    uint16_t border = on ? COL_GREEN : COL_SLATE;
+    drawChamferRect(tft, rx, 156, 108, 64, 6, border, COL_PANEL);
+    tft.setTextSize(1);
+    tft.setTextColor(COL_TEXT);
+    tft.setCursor(rx + 10, 164);
+    String label = String(hud.remoteLabels[i]);
+    label.toUpperCase();
+    tft.print(label.substring(0, 10));
+    drawChamferRect(tft, rx + 10, 178, 88, 22, 4, border, on ? 0x0100 : COL_BG);
+    drawCenteredText(tft, on ? "ON" : "OFF", rx + 54, 185, 1, on ? COL_GREEN : COL_MUTED);
+    drawCenteredText(tft, !known ? "UNKNOWN" : (on ? "ACK OK" : "OFF"),
+                     rx + 54, 206, 1, COL_MUTED);
+  }
+  if (hud.remoteCount > 2) {
+    char more[24];
+    snprintf(more, sizeof(more), "+%u more via voice", (unsigned)(hud.remoteCount - 2));
+    drawCenteredText(tft, more, 120, 224, 1, COL_MUTED);
+  }
 
   // ALL DEVICES OFF button
   drawChamferRect(tft, 8, 228, 224, 38, 6, COL_RUBY, COL_RED_BG);
@@ -1291,13 +1309,25 @@ static void handleTouch(int16_t tx, int16_t ty) {
         refreshHudData();
         drawDevicesScreen();
       } else if (hit(tx, ty, 8, 156, 108, 64)) {
+        if (hud.remoteCount > 0) {
+          String detail;
+          bool on = hud.remoteStates[0] > 0;
+          if (!remoteSet(hud.remoteNames[0], !on, detail))
+            Serial.println(String("[HUD] ") + hud.remoteNames[0] + " failed: " + detail);
+          refreshHudData();
+          drawTopBar();
+          drawDevicesScreen();
+        }
+      } else if (hit(tx, ty, 124, 156, 108, 64) && hud.remoteCount > 1) {
         String detail;
-        if (!remoteSet("relay", !hud.relayOn, detail))
-          Serial.println("[HUD] Relay command failed: " + detail);
+        bool on = hud.remoteStates[1] > 0;
+        if (!remoteSet(hud.remoteNames[1], !on, detail))
+          Serial.println(String("[HUD] ") + hud.remoteNames[1] + " failed: " + detail);
         refreshHudData();
         drawTopBar();
         drawDevicesScreen();
-      } else if (hit(tx, ty, 128, 174, 100, 32)) {
+      } else if (hit(tx, ty, 124, 156, 108, 64) && hud.remoteCount <= 1) {
+        // No second relay: use this card area as a servo control.
         hud.servoAngle = (uint8_t)constrain((tx - 134) * 180 / 88, 0, 180);
         if (!isServoAttached(DEFAULT_SERVO_PIN) && !attachServo(DEFAULT_SERVO_PIN)) {
           Serial.println("[HUD] Could not attach the default servo.");
