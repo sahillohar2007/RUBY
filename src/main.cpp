@@ -1483,6 +1483,99 @@ static void maybeRefreshWeather() {
   fetchOpenWeather(loc);
 }
 
+static bool isForecastQuery(const String& text) {
+  String t = text;
+  t.toLowerCase();
+  const char* words[] = {"forecast", "tomorrow", "next few days", "next 2 days", "next 3 days",
+    "next 5 days", "next week", "this week", "will it rain", "going to rain", "later today",
+    "later this", "coming days", "days ahead"};
+  for (const char* w : words) if (t.indexOf(w) >= 0) return true;
+  return false;
+}
+
+// OpenWeather 5-day / 3-hourly forecast (free tier), condensed to per-day min/max + rain chance.
+static String fetchOpenWeatherForecast(const String& location, int maxDays, bool skipToday) {
+  if (String(OPENWEATHER_API_KEY).length() == 0) {
+    Serial.println("[weather] OPENWEATHER_API_KEY not set");
+    return "";
+  }
+  String loc = location;
+  loc.trim();
+  if (loc.length() == 0) {
+    Serial.println("[weather] No location for forecast");
+    return "";
+  }
+  if (maxDays < 1) maxDays = 3;
+  if (maxDays > 5) maxDays = 5;
+  int cnt = (maxDays + (skipToday ? 1 : 0)) * 8;
+
+  String url = String("https://api.openweathermap.org/data/2.5/forecast?q=") +
+               urlEncodeSpaces(loc) + "&appid=" + OPENWEATHER_API_KEY +
+               "&units=metric&cnt=" + String(cnt);
+  HTTPClient http;
+  http.begin(url);
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+
+  String out = "";
+  int code = http.GET();
+  if (code == 200) {
+    // Filter keeps only the fields we need, drastically reducing JSON RAM use.
+    JsonDocument filter;
+    filter["list"][0]["dt_txt"] = true;
+    filter["list"][0]["main"]["temp_min"] = true;
+    filter["list"][0]["main"]["temp_max"] = true;
+    filter["list"][0]["pop"] = true;
+    filter["list"][0]["weather"][0]["description"] = true;
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter))) {
+      JsonArray list = doc["list"].as<JsonArray>();
+      String dayKey, desc;
+      float lo = 1000.0f, hi = -1000.0f, pop = 0.0f;
+      int shown = 0, skip = skipToday ? 1 : 0;
+      auto flushDay = [&]() {
+        if (dayKey.length() == 0 || shown >= maxDays) return;
+        if (skip > 0) { skip--; return; }
+        char line[160];
+        snprintf(line, sizeof(line), "%s: %s, %.0f-%.0f C, rain %d%%; ",
+                 dayKey.c_str(), desc.length() ? desc.c_str() : "unknown",
+                 lo, hi, (int)(pop * 100 + 0.5f));
+        out += String(line);
+        shown++;
+      };
+      for (JsonObject e : list) {
+        const char* dt = e["dt_txt"] | "";
+        String key = String(dt).substring(0, 10);
+        if (key != dayKey) {
+          flushDay();
+          dayKey = key;
+          lo = 1000.0f; hi = -1000.0f; pop = 0.0f; desc = "";
+        }
+        float tmin = e["main"]["temp_min"] | NAN;
+        float tmax = e["main"]["temp_max"] | NAN;
+        float p = e["pop"] | 0.0f;
+        const char* d = e["weather"][0]["description"] | "";
+        if (!isnan(tmin) && tmin < lo) lo = tmin;
+        if (!isnan(tmax) && tmax > hi) hi = tmax;
+        if (p > pop) { pop = p; desc = String(d); }
+        else if (desc.length() == 0 && d[0]) desc = String(d);
+      }
+      flushDay();
+      if (out.length() > 0) {
+        while (out.endsWith("; ")) out = out.substring(0, out.length() - 2);
+        Serial.println(String("[weather] forecast (") + loc + "): " + out);
+      }
+    } else {
+      Serial.println("[weather] forecast JSON parse failed");
+    }
+  } else {
+    Serial.printf("[weather] forecast HTTP error: %d\n", code);
+    if (code == 404) out = "WEATHER_NOT_FOUND";
+  }
+  http.end();
+  return out;
+}
+
 String webSearch(const String& query) {
   HTTPClient http;
   http.begin("https://api.tavily.com/search");
@@ -1631,11 +1724,16 @@ String askRuby(const String& userText) {
   if (!needDevice && isWeatherQuery(userText)) {
     String loc = extractWeatherLocation(userText);
     Serial.println(String("[weather] location: ") + (loc.length() ? loc : String("(none)")));
-    String wx = fetchOpenWeather(loc);
+    String low = userText; low.toLowerCase();
+    bool forecast = isForecastQuery(userText);
+    int maxDays = (low.indexOf("week") >= 0 || low.indexOf("5 day") >= 0 || low.indexOf("next 5") >= 0) ? 5
+                : (low.indexOf("tomorrow") >= 0 || low.indexOf("next 2") >= 0) ? 2 : 3;
+    bool skipToday = low.indexOf("tomorrow") >= 0 && low.indexOf("today") < 0;
+    String wx = forecast ? fetchOpenWeatherForecast(loc, maxDays, skipToday) : fetchOpenWeather(loc);
     if (wx == "WEATHER_NOT_FOUND") {
       return "I couldn't find weather for " + (loc.length() ? loc : String("that location")) + ". Try saying the city name.";
     } else if (wx.length() > 0) {
-      searchContext = "Live weather data (OpenWeather): " + wx;
+      searchContext = (forecast ? "Forecast data (OpenWeather): " : "Live weather data (OpenWeather): ") + wx;
     } else {
       // No key / no location / network issue: fall back to Tavily so it still answers.
       String query = buildSearchQuery(userText);
