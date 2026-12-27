@@ -16,6 +16,7 @@
 #include "schedule_logic.h"
 #include "ldr_sensor.h"
 #include "suggestions.h"
+#include "time_tools.h"
 
 extern int rubyLongTermFactCount();
 extern int rubyLongTermFactMax();
@@ -100,6 +101,7 @@ struct HudState {
 
 static HudState hud;
 static unsigned long lastFrameMs = 0;
+static unsigned long lastClockLiveMs = 0;
 static unsigned long lastTouchMs = 0;
 static unsigned long lastDataMs = 0;
 static unsigned long lastColonMs = 0;
@@ -142,11 +144,19 @@ static const uint8_t LED_RGB[6][3] = {
 };
 
 static void redrawAll();
-static void drawActiveContent();
 static void drawTopBar();
+static void drawTopBarStatus();
 static void drawNavBar();
 static void drawHomeClock();
+static void drawHomeClockTime();
+static void drawHomeDate();
 static void drawHomeMetrics();
+static void drawHomeMetric(uint8_t idx);
+static void drawClockScreen();
+static void drawClockLive();
+static void drawChatLive();
+static void drawChatBubbles();
+static void drawSystemSttButtons();
 static void drawHomeReticles(uint16_t accent);
 static void drawHomeStatePill();
 static void renderOrbFrame();
@@ -193,8 +203,25 @@ static uint8_t activeReminderCount() {
   return (uint8_t)min(proactiveReminderCount(), 255);
 }
 
-static bool refreshHudData() {
+// Fine-grained dirty flags: only the regions whose values actually changed are
+// repainted, so a fluctuating LDR/temp/heap never wipes the whole display.
+enum : uint32_t {
+  DF_TOP_STATUS = 1u << 0,
+  DF_NAV        = 1u << 1,
+  DF_HOME_DATE  = 1u << 2,
+  DF_HOME_GOAL  = 1u << 3,
+  DF_HOME_MEM   = 1u << 4,
+  DF_HOME_TEMP  = 1u << 5,
+  DF_HOME_WIFI  = 1u << 6,
+  DF_SYSTEM_STT = 1u << 7,
+  DF_DEVICES    = 1u << 8,
+  DF_REMIND     = 1u << 9,
+  DF_CLOCK_FULL = 1u << 10,
+};
+
+static bool refreshHudData(uint32_t* dirty = nullptr) {
   HudState previous = hud;
+  uint32_t d = 0;
   hud.wifiOnline = WiFi.status() == WL_CONNECTED;
   hud.ldrReady = ldrIsReady();
   hud.ldrPercent = ldrPercent();
@@ -263,39 +290,75 @@ static bool refreshHudData() {
     strlcpy(hud.dateText, "NO CLOCK", sizeof(hud.dateText));
   }
 
-  bool tempChanged = (isnan(previous.weatherTempC) != isnan(hud.weatherTempC)) ||
-                     (!isnan(hud.weatherTempC) && fabsf(previous.weatherTempC - hud.weatherTempC) >= 0.5f);
-  bool changed = previous.wifiOnline != hud.wifiOnline ||
-                 previous.ldrReady != hud.ldrReady ||
-                 previous.ldrPercent != hud.ldrPercent ||
-                 tempChanged ||
-                 previous.useGroqStt != hud.useGroqStt ||
-                 previous.memCount != hud.memCount ||
-                 previous.memMax != hud.memMax ||
-                 previous.goalActive != hud.goalActive ||
+  bool wifiChg = previous.wifiOnline != hud.wifiOnline;
+  bool sttChg  = previous.useGroqStt != hud.useGroqStt;
+  bool tempChg = (isnan(previous.weatherTempC) != isnan(hud.weatherTempC)) ||
+                 (!isnan(hud.weatherTempC) && fabsf(previous.weatherTempC - hud.weatherTempC) >= 0.5f);
+  bool goalChg = previous.goalActive != hud.goalActive ||
                  previous.goalDone != hud.goalDone ||
-                 previous.goalTotal != hud.goalTotal ||
-                 previous.ledOn != hud.ledOn ||
-                 previous.ledColorIdx != hud.ledColorIdx ||
-                 previous.ledBrightness != hud.ledBrightness ||
-                 previous.remoteCount != hud.remoteCount ||
-                 previous.servoAngle != hud.servoAngle ||
-                 previous.servoKnown != hud.servoKnown ||
-                 previous.hour != hud.hour ||
-                 previous.minute != hud.minute ||
-                 previous.clockOk != hud.clockOk ||
-                 strcmp(previous.dateText, hud.dateText) != 0;
-  for (int i = 0; i < 2; i++) {
-    changed = changed || previous.reminders[i].active != hud.reminders[i].active ||
-              strcmp(previous.reminders[i].time, hud.reminders[i].time) != 0 ||
-              strcmp(previous.reminders[i].text, hud.reminders[i].text) != 0;
-  }
-  for (int i = 0; i < 4; i++) changed = changed || previous.routines[i] != hud.routines[i];
+                 previous.goalTotal != hud.goalTotal;
+  bool memChg  = previous.memCount != hud.memCount || previous.memMax != hud.memMax;
+  bool clockChg = previous.hour != hud.hour || previous.minute != hud.minute ||
+                  previous.clockOk != hud.clockOk ||
+                  strcmp(previous.dateText, hud.dateText) != 0;
+
+  if (wifiChg || sttChg) d |= DF_TOP_STATUS;
+  if (clockChg) d |= DF_HOME_DATE;
+  if (goalChg) d |= DF_HOME_GOAL;
+  if (memChg)  d |= DF_HOME_MEM;
+  if (tempChg) d |= DF_HOME_TEMP;
+  if (wifiChg) d |= DF_HOME_WIFI;
+
+  bool deviceChg = previous.ledOn != hud.ledOn ||
+                   previous.ledColorIdx != hud.ledColorIdx ||
+                   previous.ledBrightness != hud.ledBrightness ||
+                   previous.remoteCount != hud.remoteCount ||
+                   previous.servoAngle != hud.servoAngle ||
+                   previous.servoKnown != hud.servoKnown;
+  bool relayChg = false;
   for (uint8_t i = 0; i < HudState::MAX_REMOTE; i++) {
-    changed = changed || previous.remoteStates[i] != hud.remoteStates[i] ||
-              strcmp(previous.remoteNames[i], hud.remoteNames[i]) != 0;
+    if (previous.remoteStates[i] != hud.remoteStates[i] ||
+        strcmp(previous.remoteNames[i], hud.remoteNames[i]) != 0) {
+      relayChg = true;
+      break;
+    }
   }
-  return changed;
+  if (deviceChg || relayChg) d |= DF_DEVICES;
+  if (relayChg) d |= DF_TOP_STATUS;
+  if (sttChg) d |= DF_SYSTEM_STT;
+
+  bool remindChg = goalChg;
+  for (int i = 0; i < 2; i++) {
+    if (previous.reminders[i].active != hud.reminders[i].active ||
+        strcmp(previous.reminders[i].time, hud.reminders[i].time) != 0 ||
+        strcmp(previous.reminders[i].text, hud.reminders[i].text) != 0) remindChg = true;
+  }
+  for (int i = 0; i < 4; i++) if (previous.routines[i] != hud.routines[i]) remindChg = true;
+  if (remindChg) d |= DF_REMIND;
+
+  // Badges on the nav bar only change when counts change, not every second.
+  static int lastClockBadge = -1;
+  static int lastRemBadge = -1;
+  if (lastClockBadge != timeToolsActiveCount() || lastRemBadge != activeReminderCount()) {
+    lastClockBadge = timeToolsActiveCount();
+    lastRemBadge = activeReminderCount();
+    d |= DF_NAV;
+  }
+
+  // Detect alarm/timer/ringing changes from voice or serial while CLOCK is open.
+  static int lastClockSig = -1;
+  static String lastLapSig = "";
+  int clockSig = timeToolsAlarmCount() * 100 + timeToolsTimerCount() +
+                 (timeToolsIsRinging() ? 10000 : 0) + (timeToolsIsSnoozed() ? 20000 : 0);
+  String lapSig = timeToolsLastLap();
+  if (lastClockSig != clockSig || lastLapSig != lapSig) {
+    lastClockSig = clockSig;
+    lastLapSig = lapSig;
+    d |= DF_CLOCK_FULL;
+  }
+
+  if (dirty) *dirty = d;
+  return d != 0;
 }
 
 static void setBacklight(uint8_t value) {
@@ -388,6 +451,11 @@ static void drawTabIcon(HudTab t, int16_t cx, int16_t cy, uint16_t col) {
       tft.drawFastHLine(cx - 6, cy + 4, 13, col);
       tft.fillCircle(cx, cy + 6, 1, col);
       break;
+    case HudTab::CLOCK:
+      tft.drawCircle(cx, cy, 6, col);
+      tft.drawFastVLine(cx, cy - 4, 4, col);
+      tft.drawFastHLine(cx, cy, 4, col);
+      break;
     case HudTab::SYSTEM:
       tft.drawCircle(cx, cy, 5, col);
       tft.drawCircle(cx, cy, 2, col);
@@ -428,6 +496,7 @@ void displayHudBegin() {
   redrawAll();
   lastFrameMs = millis();
   lastColonMs = lastFrameMs;
+  lastClockLiveMs = lastFrameMs;
 }
 
 static void handleSingleCharCommand(char c);
@@ -448,6 +517,7 @@ static void dispatchSerialLine() {
   } else {
     if (line.startsWith("remote")) remoteHandleSerial(line);
     else if (line.startsWith("suggest")) suggestionsHandleSerial(line);
+    else if (line.startsWith("timers")) timeToolsHandleSerial(line);
   }
 }
 
@@ -467,6 +537,8 @@ static void handleSingleCharCommand(char c) {
     hud.tab = HudTab::DEVICES; redrawAll();
   } else if (c == 'r' || c == 'R') {
     hud.tab = HudTab::REMIND; redrawAll();
+  } else if (c == 'k' || c == 'K') {
+    hud.tab = HudTab::CLOCK; redrawAll();
   } else if (c == 's' || c == 'S') {
     hud.tab = HudTab::SYSTEM; redrawAll();
   } else if (c == 'l' || c == 'L') {
@@ -480,11 +552,14 @@ static void handleSerialCommands() {
     if (remoteSerialReading) {
       if (c == '\r') continue;
       if (c == '\n') { dispatchSerialLine(); continue; }
-      bool isRemotePrefix = remoteSerialLine[0] == 'r' || remoteSerialLine[0] == 'R';
-      bool matchesWord = isRemotePrefix ? (c == 'e' || c == 'E') : (c == 'u' || c == 'U');
+      char first = remoteSerialLine[0];
+      // "remote", "suggest", "timers" are multi-word CLI prefixes; a different
+      // second character falls back to the single-letter tab/debug shortcuts.
+      bool matchesWord = (first == 'r' || first == 'R') ? (c == 'e' || c == 'E')
+                       : (first == 's' || first == 'S') ? (c == 'u' || c == 'U')
+                                                        : (c == 'i' || c == 'I');
       if (remoteSerialLine.length() == 1 && !matchesWord) {
         // Not "remote ..." or "suggest ...": keep the single-letter tab shortcut.
-        char first = remoteSerialLine[0];
         remoteSerialReading = false;
         remoteSerialLine = "";
         handleSingleCharCommand(first);
@@ -495,8 +570,8 @@ static void handleSerialCommands() {
       remoteSerialLastMs = millis();
       continue;
     }
-    if (c == 'r' || c == 'R' || c == 's' || c == 'S') {
-      // 'r'/'s' alone = tab shortcut; "remote ..." = remote CLI, "suggest ..." = suggestions CLI.
+    if (c == 'r' || c == 'R' || c == 's' || c == 'S' || c == 't' || c == 'T') {
+      // Single letter = tab/debug shortcut; "remote", "suggest", "timers" = CLI.
       remoteSerialReading = true;
       remoteSerialLine = String(c);
       remoteSerialLastMs = millis();
@@ -528,25 +603,35 @@ void displayHudTick() {
 
   if (now - lastDataMs >= 1000UL) {
     lastDataMs = now;
-    bool changed = refreshHudData();
-    if (changed) {
-      drawTopBar();
-      if (hud.tab == HudTab::HOME) {
-        drawHomeClock();
-        drawHomeMetrics();
-        drawNavBar();
-      } else if (hud.tab == HudTab::SYSTEM) {
-        drawSystemDynamic();
-        drawNavBar();
-      } else {
-        drawActiveContent();
-        drawNavBar();
+    uint32_t dirty = 0;
+    refreshHudData(&dirty);
+    if (dirty & DF_TOP_STATUS) drawTopBarStatus();
+    if (dirty & DF_NAV) drawNavBar();
+
+    if (hud.tab == HudTab::HOME) {
+      if (dirty & DF_HOME_DATE) {
+        drawHomeDate();
+        drawHomeClockTime();
       }
+      if (dirty & DF_HOME_GOAL) drawHomeMetric(0);
+      if (dirty & DF_HOME_MEM) drawHomeMetric(1);
+      if (dirty & DF_HOME_TEMP) drawHomeMetric(2);
+      if (dirty & DF_HOME_WIFI) drawHomeMetric(3);
     } else if (hud.tab == HudTab::SYSTEM) {
-      // Refresh only the live values (RAM/PSRAM/wake/clock-derived) without
-      // redrawing the whole screen, which caused visible flicker.
+      if (dirty & DF_SYSTEM_STT) drawSystemSttButtons();
       drawSystemDynamic();
+    } else if (hud.tab == HudTab::DEVICES && (dirty & DF_DEVICES)) {
+      drawDevicesScreen();
+    } else if (hud.tab == HudTab::REMIND && (dirty & DF_REMIND)) {
+      drawRemindScreen();
+    } else if (hud.tab == HudTab::CLOCK && (dirty & DF_CLOCK_FULL)) {
+      drawClockScreen();
     }
+  }
+
+  if (hud.tab == HudTab::CLOCK && now - lastClockLiveMs >= 1000UL) {
+    lastClockLiveMs = now;
+    drawClockLive();
   }
 
   if (hud.tab == HudTab::DEVICES && deviceStatus[0] && now >= deviceStatusUntilMs) {
@@ -558,7 +643,7 @@ void displayHudTick() {
     if (now - lastColonMs >= 500UL) {
       lastColonMs = now;
       colonOn = !colonOn;
-      drawHomeClock();
+      drawHomeClockTime();
     }
     if (now - lastFrameMs >= 45UL) {
       float dt = (now - lastFrameMs) / 1000.0f;
@@ -575,19 +660,19 @@ void displayHudSetState(RubyState state) {
   if (hud.state == state) return;
   hud.state = state;
   if (!displayReady) return;
-  drawTopBar();
+  drawTopBarStatus();
   if (hud.tab == HudTab::HOME) {
     drawHomeReticles(stateAccent(hud.state));
     drawHomeStatePill();
   } else if (hud.tab == HudTab::CHAT) {
-    drawChatScreen();
+    drawChatLive();
   }
 }
 
 void displayHudSetTranscript(const String& user, const String& ruby) {
   strlcpy(hud.userLine, user.c_str(), sizeof(hud.userLine));
   strlcpy(hud.rubyLine, ruby.c_str(), sizeof(hud.rubyLine));
-  if (displayReady && hud.tab == HudTab::CHAT) drawChatScreen();
+  if (displayReady && hud.tab == HudTab::CHAT) drawChatBubbles();
 }
 
 void displayHudSetWakeScore(float score) {
@@ -601,7 +686,7 @@ void displayHudSetWakeScore(float score) {
 void displayHudSetTiming(uint16_t sttMs, uint16_t llmMs) {
   hud.sttMs = sttMs;
   hud.llmMs = llmMs;
-  if (displayReady && hud.tab == HudTab::CHAT) drawChatScreen();
+  if (displayReady && hud.tab == HudTab::CHAT) drawChatLive();
 }
 
 bool displayHudTakeTalkRequest() {
@@ -647,6 +732,14 @@ static void drawTopBar() {
   tft.setCursor(10, 22);
   tft.print("AI ASSISTANT");
 
+  drawTopBarStatus();
+}
+
+// Partial refresh of only the right-side status icons (+ header divider).
+static void drawTopBarStatus() {
+  tft.fillRect(120, 6, 114, 24, COL_BG);
+  tft.setTextSize(1);
+
   // Right: Wi-Fi, STT pill, RELAY dot, mic icon
   drawWifiIcon(126, 11, COL_CYAN, hud.wifiOnline);
 
@@ -677,13 +770,14 @@ static void drawNavBar() {
   tft.fillRect(4, 274, TFT_WIDTH - 8, 42, COL_BG);
   tft.drawFastHLine(8, 274, TFT_WIDTH - 16, COL_CYAN_DIM);
 
-  static const char* labels[5] = { "HOME", "CHAT", "DEVICES", "REMIND", "SYSTEM" };
+  static const char* labels[6] = { "HOME", "CHAT", "DEVICE", "REMIND", "CLOCK", "SYSTEM" };
   uint8_t remCount = activeReminderCount();
+  int clockActive = timeToolsActiveCount();
 
-  for (uint8_t i = 0; i < 5; i++) {
-    int16_t x = 5 + i * 46;
+  for (uint8_t i = 0; i < 6; i++) {
+    int16_t x = 4 + i * 39;
     int16_t y = 277;
-    int16_t w = 46;
+    int16_t w = 37;
     int16_t h = 38;
     bool active = ((uint8_t)hud.tab == i);
 
@@ -693,7 +787,7 @@ static void drawNavBar() {
     uint16_t textC  = active ? COL_TEXT : COL_MUTED;
 
     drawChamferRect(tft, x + 1, y, w - 2, h, 4, border, fill);
-    if (active) tft.drawFastHLine(x + 8, y + h - 2, w - 16, COL_CYAN);
+    if (active) tft.drawFastHLine(x + 6, y + h - 2, w - 12, COL_CYAN);
 
     drawTabIcon((HudTab)i, x + w / 2, y + 13, iconC);
     drawCenteredText(tft, labels[i], x + w / 2, y + 26, 1, textC);
@@ -706,6 +800,14 @@ static void drawNavBar() {
       tft.setTextColor(COL_BG);
       tft.setCursor(bx - 2, by - 3);
       tft.print(remCount);
+    } else if (i == (uint8_t)HudTab::CLOCK && clockActive > 0) {
+      int16_t bx = x + w - 9;
+      int16_t by = y + 7;
+      tft.fillCircle(bx, by, 6, COL_CYAN);
+      tft.setTextSize(1);
+      tft.setTextColor(COL_BG);
+      tft.setCursor(bx - 2, by - 3);
+      tft.print(clockActive > 9 ? 9 : clockActive);
     }
   }
 }
@@ -718,12 +820,20 @@ static void clearViewport() {
 // Tab 0: HOME (Clock + 3D Wireframe Orb + State Pill + Waveform + 4 Metrics)
 // ----------------------------------------------------------------------------
 static void drawHomeClock() {
-  tft.fillRect(8, 37, TFT_WIDTH - 16, 20, COL_BG);
+  drawHomeDate();
+  drawHomeClockTime();
+}
+
+static void drawHomeDate() {
+  tft.fillRect(8, 37, 100, 20, COL_BG);
   tft.setTextSize(1);
   tft.setTextColor(COL_MUTED);
   tft.setCursor(10, 43);
   tft.print(hud.dateText);
+}
 
+static void drawHomeClockTime() {
+  tft.fillRect(166, 37, 70, 20, COL_BG);
   char buf[8];
   if (hud.clockOk)
     snprintf(buf, sizeof(buf), "%02u%c%02u", hud.hour, colonOn ? ':' : ' ', hud.minute);
@@ -759,11 +869,12 @@ static void drawHomeStatePill() {
   drawCenteredText(tft, statePillLabel(hud.state), x + w / 2 + 6, y + 7, 1, COL_TEXT);
 }
 
-static void drawHomeMetrics() {
+static void drawHomeMetric(uint8_t idx) {
   const int16_t y = 232, h = 38, w = 54, gap = 4;
   const int16_t xs[4] = { 6, 6 + w + gap, 6 + 2 * (w + gap), 6 + 3 * (w + gap) };
 
   // Card 1: GOAL
+  if (idx == 0) {
   drawChamferRect(tft, xs[0], y, w, h, 4, hud.goalActive ? COL_BORDER : COL_SLATE, COL_PANEL);
   drawCenteredText(tft, "GOAL", xs[0] + w / 2, y + 5, 1, COL_MUTED);
   char gbuf[10];
@@ -775,6 +886,7 @@ static void drawHomeMetrics() {
   tft.fillRect(xs[0] + 6, y + 29, gfill, 4, COL_CYAN);
 
   // Card 2: MEM
+  } else if (idx == 1) {
   drawChamferRect(tft, xs[1], y, w, h, 4, COL_BORDER, COL_PANEL);
   drawCenteredText(tft, "MEM", xs[1] + w / 2, y + 5, 1, COL_MUTED);
   char mbuf[10];
@@ -785,6 +897,7 @@ static void drawHomeMetrics() {
   tft.fillRect(xs[1] + 6, y + 29, mfill, 4, 0x07F3);
 
   // Card 3: TEMP (current outdoor temperature from OpenWeather)
+  } else if (idx == 2) {
   bool tempOk = !isnan(hud.weatherTempC);
   char tbuf[10];
   if (!tempOk) strlcpy(tbuf, "--", sizeof(tbuf));
@@ -794,10 +907,16 @@ static void drawHomeMetrics() {
   drawCenteredText(tft, tbuf, xs[2] + w / 2, y + 19, 1, tempOk ? COL_TEXT : COL_MUTED);
 
   // Card 4: WI-FI
+  } else if (idx == 3) {
   drawChamferRect(tft, xs[3], y, w, h, 4, COL_BORDER, COL_PANEL);
   drawCenteredText(tft, "Wi-Fi", xs[3] + w / 2, y + 5, 1, COL_MUTED);
   drawCenteredText(tft, hud.wifiOnline ? "ON" : "OFF", xs[3] + w / 2, y + 19, 1,
                    hud.wifiOnline ? COL_GREEN : COL_RUBY);
+  }
+}
+
+static void drawHomeMetrics() {
+  for (uint8_t i = 0; i < 4; i++) drawHomeMetric(i);
 }
 
 static void renderOrbFrame() {
@@ -1001,6 +1120,38 @@ static void drawChatScreen() {
   drawCenteredText(tft, "STOP", 206, 237, 1, COL_TEXT);
 }
 
+static void drawChatLive() {
+  // Only the state dot, timing pills and TALK button border change mid-chat.
+  tft.fillCircle(14, 46, 5, COL_BG);
+  tft.fillCircle(14, 46, 4, stateAccent(hud.state));
+  char lbuf[16];
+  tft.fillRect(116, 41, 52, 12, COL_PANEL);
+  snprintf(lbuf, sizeof(lbuf), "STT %ums", hud.sttMs);
+  drawCenteredText(tft, lbuf, 142, 43, 1, COL_TEXT);
+  tft.fillRect(176, 41, 54, 12, COL_PANEL);
+  snprintf(lbuf, sizeof(lbuf), "LLM %ums", hud.llmMs);
+  drawCenteredText(tft, lbuf, 203, 43, 1, COL_TEXT);
+  drawChamferRect(tft, 8, 218, 164, 46, 6, stateAccent(hud.state), COL_PANEL_HI);
+  drawMicIcon(28, 241, stateAccent(hud.state), false);
+  drawCenteredText(tft, "TALK", 102, 237, 1, COL_TEXT);
+}
+
+static void drawChatBubbles() {
+  // Repaint bubble interiors only — borders and buttons stay untouched.
+  tft.fillRect(30, 68, 200, 48, COL_PANEL);
+  tft.setTextSize(1);
+  tft.setTextColor(COL_MUTED);
+  tft.setCursor(38, 73);
+  tft.print("YOU");
+  drawWrappedText(38, 86, 184, hud.userLine, COL_TEXT);
+
+  tft.fillRect(10, 130, 200, 52, COL_PANEL_HI);
+  tft.setTextColor(COL_CYAN);
+  tft.setCursor(18, 135);
+  tft.print("RUBY");
+  drawWrappedText(18, 148, 184, hud.rubyLine, COL_TEXT);
+}
+
 // ----------------------------------------------------------------------------
 // Tab 2: DEVICES (RGB LED + swatches + brightness + RELAY + SERVO + ALL OFF)
 // ----------------------------------------------------------------------------
@@ -1191,7 +1342,227 @@ static void drawRemindScreen() {
 }
 
 // ----------------------------------------------------------------------------
-// Tab 4: SYSTEM (STT switch + BL PWM slider + Wake Meter + Diagnostics)
+// Tab 4: CLOCK (interactive Alarms + Timers + Stopwatch)
+// ----------------------------------------------------------------------------
+enum class ClockSub : uint8_t { ALARM = 0, TIMER = 1, STOPWATCH = 2 };
+static ClockSub clockSub = ClockSub::ALARM;
+static int clockAlarmH = 7, clockAlarmM = 0;
+static bool clockAlarmDaily = false;
+static long clockTimerSec = 300;  // 5 minutes default
+static char clockMsg[36] = "";
+static unsigned long clockMsgUntilMs = 0;
+static bool clockMsgWasActive = false;
+
+static void clockFlash(const String& msg) {
+  strlcpy(clockMsg, msg.c_str(), sizeof(clockMsg));
+  clockMsgUntilMs = millis() + 3500UL;
+  clockMsgWasActive = true;
+}
+
+static void drawClockButton(int16_t x, int16_t y, int16_t w, int16_t h, const char* label,
+                            uint16_t border, uint16_t textCol = COL_TEXT, bool hi = false) {
+  drawChamferRect(tft, x, y, w, h, 4, border, hi ? COL_PANEL_HI : COL_PANEL);
+  drawCenteredText(tft, label, x + w / 2, y + (h > 7 ? (h - 7) / 2 : 0), 1, textCol);
+}
+
+static void drawClockSection(int16_t y0) {
+  // Ringing / snoozed alarm banner with touch actions
+  bool ringing = timeToolsIsRinging();
+  bool snoozed = timeToolsIsSnoozed();
+  if (ringing || snoozed) {
+    drawChamferRect(tft, 8, 38, 224, 28, 5, COL_RUBY, COL_RED_BG);
+    tft.setTextSize(1);
+    tft.setTextColor(COL_TEXT);
+    tft.setCursor(16, 48);
+    if (ringing) tft.print("ALARM RINGING!");
+    else tft.print("ALARM SNOOZED");
+    drawClockButton(146, 42, 40, 20, "STOP", COL_CYAN, COL_TEXT, true);
+    drawClockButton(190, 42, 40, 20, "SNZ 5", COL_AMBER, COL_TEXT, false);
+    y0 = 70;
+  }
+
+  // Sub-tab selector
+  const uint8_t subCount = 3;
+  for (uint8_t i = 0; i < subCount; i++) {
+    static const char* names[3] = { "ALARM", "TIMER", "STOPWATCH" };
+    bool active = (uint8_t)clockSub == i;
+    drawClockButton((int16_t)(8 + i * 76), y0, 72, 22, names[i],
+                    active ? COL_CYAN : COL_CYAN_DIM, active ? COL_TEXT : COL_MUTED, active);
+  }
+
+  int16_t eY = y0 + 26;
+  int16_t listY = y0 + 114;
+  int16_t listH = 270 - listY;
+  bool msgActive = clockMsg[0] && millis() < clockMsgUntilMs;
+  int16_t rowBottom = msgActive ? 248 : 266;
+  int maxRows = max(0, (int)(rowBottom - (listY + 20)) / 22);
+
+  tft.setTextSize(1);
+  if (clockSub == ClockSub::ALARM) {
+    // Editor
+    drawChamferRect(tft, 8, eY, 224, 84, 6, COL_BORDER, COL_PANEL);
+    char big[12];
+    snprintf(big, sizeof(big), "%02d:%02d", clockAlarmH, clockAlarmM);
+    drawCenteredText(tft, big, 120, eY + 6, 3, COL_CYAN);
+    drawClockButton(12, eY + 40, 52, 20, "-H", COL_CYAN_DIM);
+    drawClockButton(68, eY + 40, 52, 20, "+H", COL_CYAN_DIM);
+    drawClockButton(124, eY + 40, 52, 20, "-M", COL_CYAN_DIM);
+    drawClockButton(180, eY + 40, 52, 20, "+M", COL_CYAN_DIM);
+    drawClockButton(12, eY + 64, 100, 18,
+                    clockAlarmDaily ? "DAILY: ON" : "DAILY: OFF",
+                    clockAlarmDaily ? COL_AMBER : COL_CYAN_DIM,
+                    clockAlarmDaily ? COL_AMBER : COL_MUTED, clockAlarmDaily);
+    drawClockButton(118, eY + 64, 114, 18, "SET ALARM", COL_GREEN, COL_TEXT, true);
+
+    // Saved alarms
+    drawChamferRect(tft, 8, listY, 224, listH, 6, COL_BORDER, COL_PANEL);
+    tft.setTextColor(COL_CYAN);
+    tft.setCursor(16, listY + 6);
+    tft.print("SAVED ALARMS");
+    int aCount = timeToolsAlarmCount();
+    if (aCount > maxRows) {
+      tft.setTextColor(COL_MUTED);
+      tft.setCursor(194, listY + 6);
+      tft.printf("+%d", aCount - maxRows);
+    }
+    if (!aCount) {
+      drawCenteredText(tft, "None - set time above", 120, listY + 40, 1, COL_MUTED);
+    } else {
+      for (int i = 0; i < min(aCount, maxRows); i++) {
+        int16_t ry = listY + 20 + i * 22;
+        char tbuf[8], lbuf[18];
+        bool daily = false;
+        if (!timeToolsAlarmAt(i, tbuf, sizeof(tbuf), lbuf, sizeof(lbuf), daily)) continue;
+        drawChamferRect(tft, 14, ry, 212, 20, 3, COL_CYAN_DIM, COL_BG);
+        tft.setTextColor(COL_CYAN);
+        tft.setCursor(20, ry + 6);
+        tft.print(tbuf);
+        tft.setTextColor(COL_TEXT);
+        tft.setCursor(58, ry + 6);
+        tft.print(lbuf);
+        if (daily) {
+          tft.setTextColor(COL_AMBER);
+          tft.setCursor(166, ry + 6);
+          tft.print("DAILY");
+        }
+        drawClockButton(206, ry + 1, 18, 18, "X", COL_RUBY, COL_TEXT);
+      }
+    }
+  } else if (clockSub == ClockSub::TIMER) {
+    // Editor
+    drawChamferRect(tft, 8, eY, 224, 84, 6, COL_BORDER, COL_PANEL);
+    char big[12];
+    long mm = clockTimerSec / 60, ss = clockTimerSec % 60;
+    snprintf(big, sizeof(big), "%02ld:%02ld", mm, ss);
+    drawCenteredText(tft, big, 120, eY + 6, 3, COL_GREEN);
+    drawClockButton(12, eY + 40, 52, 20, "-1m", COL_CYAN_DIM);
+    drawClockButton(68, eY + 40, 52, 20, "+1m", COL_CYAN_DIM);
+    drawClockButton(124, eY + 40, 52, 20, "-10s", COL_CYAN_DIM);
+    drawClockButton(180, eY + 40, 52, 20, "+10s", COL_CYAN_DIM);
+    drawClockButton(12, eY + 64, 220, 18, "START TIMER", COL_GREEN, COL_TEXT, true);
+
+    // Active timers
+    drawChamferRect(tft, 8, listY, 224, listH, 6, COL_BORDER, COL_PANEL);
+    tft.setTextColor(COL_CYAN);
+    tft.setCursor(16, listY + 6);
+    tft.print("ACTIVE TIMERS");
+    int tCount = timeToolsTimerCount();
+    if (tCount > maxRows) {
+      tft.setTextColor(COL_MUTED);
+      tft.setCursor(194, listY + 6);
+      tft.printf("+%d", tCount - maxRows);
+    }
+    if (!tCount) {
+      drawCenteredText(tft, "None - set time above", 120, listY + 40, 1, COL_MUTED);
+    } else {
+      for (int i = 0; i < min(tCount, maxRows); i++) {
+        int16_t ry = listY + 20 + i * 22;
+        char rbuf[16], lbuf[18];
+        if (!timeToolsTimerAt(i, rbuf, sizeof(rbuf), lbuf, sizeof(lbuf))) continue;
+        drawChamferRect(tft, 14, ry, 212, 20, 3, COL_CYAN_DIM, COL_BG);
+        tft.setTextColor(COL_GREEN);
+        tft.setCursor(20, ry + 6);
+        tft.print(rbuf);
+        tft.setTextColor(COL_TEXT);
+        tft.setCursor(82, ry + 6);
+        tft.print(lbuf);
+        drawClockButton(206, ry + 1, 18, 18, "X", COL_RUBY, COL_TEXT);
+      }
+    }
+  } else {
+    // Stopwatch
+    bool swRunning = false;
+    String swText = timeToolsStopwatchText(swRunning);
+    drawChamferRect(tft, 8, eY, 224, 84, 6, swRunning ? COL_CYAN : COL_BORDER, COL_PANEL);
+    drawCenteredText(tft, swText.c_str(), 120, eY + 4, 3, COL_TEXT);
+    drawCenteredText(tft, swRunning ? "RUNNING" : "STOPPED", 120, eY + 34, 1,
+                     swRunning ? COL_GREEN : COL_MUTED);
+    drawClockButton(12, eY + 52, 96, 24, swRunning ? "PAUSE" : "START",
+                    swRunning ? COL_AMBER : COL_GREEN, COL_TEXT, true);
+    drawClockButton(114, eY + 52, 54, 24, "LAP", COL_CYAN_DIM);
+    drawClockButton(174, eY + 52, 58, 24, "RESET", COL_RUBY);
+
+    // Last lap + voice hint
+    drawChamferRect(tft, 8, listY, 224, listH, 6, COL_BORDER, COL_PANEL);
+    tft.setTextColor(COL_CYAN);
+    tft.setCursor(16, listY + 6);
+    tft.print("LAST LAP");
+    String lap = timeToolsLastLap();
+    drawCenteredText(tft, lap.length() ? lap.c_str() : "--:--", 120, listY + 30, 2,
+                     lap.length() ? COL_GREEN : COL_MUTED);
+    if (listH > 70) {
+      drawCenteredText(tft, "Voice: start / lap / stop stopwatch", 120, listY + 72, 1, COL_MUTED);
+    }
+  }
+
+  if (msgActive) {
+    drawCenteredText(tft, clockMsg, 120, 252, 1, COL_AMBER);
+  }
+}
+
+static void drawClockScreen() {
+  clearViewport();
+  drawClockSection(38);
+}
+
+static void drawClockLive() {
+  const unsigned long now = millis();
+  if (clockMsgWasActive && now >= clockMsgUntilMs) {
+    clockMsgWasActive = false;
+    clockMsg[0] = 0;
+    tft.fillRect(8, 244, 224, 18, COL_BG);
+  }
+
+  if (clockSub == ClockSub::STOPWATCH) {
+    const bool ringing = timeToolsIsRinging() || timeToolsIsSnoozed();
+    const int16_t eY = (ringing ? 70 : 38) + 26;
+    bool running = false;
+    String swText = timeToolsStopwatchText(running);
+    tft.fillRect(14, eY + 2, 212, 31, COL_PANEL);
+    drawCenteredText(tft, swText.c_str(), 120, eY + 4, 3, COL_TEXT);
+  } else if (clockSub == ClockSub::TIMER) {
+    const bool ringing = timeToolsIsRinging() || timeToolsIsSnoozed();
+    const int16_t y0 = ringing ? 70 : 38;
+    const int16_t listY = y0 + 114;
+    const bool msgActive = clockMsg[0] && now < clockMsgUntilMs;
+    const int16_t rowBottom = msgActive ? 248 : 266;
+    const int maxRows = max(0, (int)(rowBottom - (listY + 20)) / 22);
+    const int count = min(timeToolsTimerCount(), maxRows);
+    for (int i = 0; i < count; i++) {
+      const int16_t rowY = listY + 20 + i * 22;
+      char remain[16], label[18];
+      if (!timeToolsTimerAt(i, remain, sizeof(remain), label, sizeof(label))) continue;
+      tft.fillRect(18, rowY + 3, 62, 14, COL_BG);
+      tft.setTextSize(1);
+      tft.setTextColor(COL_GREEN);
+      tft.setCursor(20, rowY + 6);
+      tft.print(remain);
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Tab 5: SYSTEM (STT switch + BL PWM slider + Wake Meter + Diagnostics)
 // ----------------------------------------------------------------------------
 static void drawWakeMeter() {
   tft.fillRect(10, 150, 220, 16, COL_BG);
@@ -1265,6 +1636,15 @@ static void drawSystemDynamic() {
   drawSystemDiagnostics(true);
 }
 
+static void drawSystemSttButtons() {
+  drawChamferRect(tft, 8, 68, 110, 26, 4, hud.useGroqStt ? COL_CYAN : COL_SLATE,
+                  hud.useGroqStt ? COL_PANEL_HI : COL_PANEL);
+  drawCenteredText(tft, "GROQ WHISPER", 63, 77, 1, hud.useGroqStt ? COL_TEXT : COL_MUTED);
+  drawChamferRect(tft, 122, 68, 110, 26, 4, !hud.useGroqStt ? COL_AMBER : COL_SLATE,
+                  !hud.useGroqStt ? COL_PANEL_HI : COL_PANEL);
+  drawCenteredText(tft, "SARVAM", 177, 77, 1, !hud.useGroqStt ? COL_TEXT : COL_MUTED);
+}
+
 static void drawSystemScreen() {
   clearViewport();
   tft.setTextSize(1);
@@ -1319,19 +1699,10 @@ static void redrawAll() {
     case HudTab::CHAT:    drawChatScreen(); break;
     case HudTab::DEVICES: drawDevicesScreen(); break;
     case HudTab::REMIND:  drawRemindScreen(); break;
+    case HudTab::CLOCK:   drawClockScreen(); break;
     case HudTab::SYSTEM:  drawSystemScreen(); break;
   }
   drawNavBar();
-}
-
-static void drawActiveContent() {
-  switch (hud.tab) {
-    case HudTab::HOME:    drawHomeScreen(); break;
-    case HudTab::CHAT:    drawChatScreen(); break;
-    case HudTab::DEVICES: drawDevicesScreen(); break;
-    case HudTab::REMIND:  drawRemindScreen(); break;
-    case HudTab::SYSTEM:  drawSystemScreen(); break;
-  }
 }
 
 // ----------------------------------------------------------------------------
@@ -1390,9 +1761,9 @@ static void handleTouch(int16_t tx, int16_t ty) {
     tft.fillCircle(tx, ty, 3, COL_YELLOW);
   }
 
-  // Bottom 5-tab bar
+  // Bottom 6-tab bar (x = 4 + i*39, w = 37)
   if (ty >= 274) {
-    int idx = constrain((tx - 5) / 46, 0, 4);
+    int idx = constrain((tx - 4) / 39, 0, 5);
     if ((uint8_t)hud.tab != idx) {
       hud.tab = (HudTab)idx;
       redrawAll();
@@ -1509,6 +1880,105 @@ static void handleTouch(int16_t tx, int16_t ty) {
         }
       }
       break;
+
+    case HudTab::CLOCK: {
+      bool ringing = timeToolsIsRinging();
+      bool snoozed = timeToolsIsSnoozed();
+      int16_t y0 = (ringing || snoozed) ? 70 : 38;
+      String msg = "";
+      bool changed = false;
+
+      if ((ringing || snoozed) && hit(tx, ty, 8, 38, 224, 28)) {
+        if (hit(tx, ty, 146, 42, 40, 20)) {
+          timeToolsDismissAlarm();
+          msg = "Alarm stopped";
+          changed = true;
+        } else if (hit(tx, ty, 190, 42, 40, 20)) {
+          timeToolsSnoozeAlarm(5);
+          msg = "Snoozed 5 min";
+          changed = true;
+        }
+      } else if (hit(tx, ty, 8, y0, 224, 22)) {
+        clockSub = (ClockSub)constrain((tx - 8) / 76, 0, 2);
+        changed = true;
+      } else {
+        int16_t eY = y0 + 26;
+        int16_t listY = y0 + 114;
+        bool msgActive = clockMsg[0] && millis() < clockMsgUntilMs;
+        int16_t rowBottom = msgActive ? 248 : 266;
+        int maxRows = max(0, (int)(rowBottom - (listY + 20)) / 22);
+
+        if (clockSub == ClockSub::ALARM) {
+          if (hit(tx, ty, 12, eY + 40, 52, 20)) {
+            clockAlarmH = (clockAlarmH + 23) % 24; changed = true;
+          } else if (hit(tx, ty, 68, eY + 40, 52, 20)) {
+            clockAlarmH = (clockAlarmH + 1) % 24; changed = true;
+          } else if (hit(tx, ty, 124, eY + 40, 52, 20)) {
+            clockAlarmM = (clockAlarmM + 59) % 60; changed = true;
+          } else if (hit(tx, ty, 180, eY + 40, 52, 20)) {
+            clockAlarmM = (clockAlarmM + 1) % 60; changed = true;
+          } else if (hit(tx, ty, 12, eY + 64, 100, 18)) {
+            clockAlarmDaily = !clockAlarmDaily; changed = true;
+          } else if (hit(tx, ty, 118, eY + 64, 114, 18)) {
+            msg = timeToolsSetAlarmUi(clockAlarmH, clockAlarmM, clockAlarmDaily);
+            if (msg.indexOf("Sorry") < 0) msg = "Alarm saved";
+            changed = true;
+          } else if (hit(tx, ty, 14, listY + 20, 212, maxRows * 22)) {
+            int row = (ty - (listY + 20)) / 22;
+            if (row >= 0 && row < maxRows && row < timeToolsAlarmCount() &&
+                hit(tx, ty, 206, listY + 20 + row * 22 + 1, 18, 18)) {
+              timeToolsRemoveAlarm(row);
+              msg = "Alarm removed";
+              changed = true;
+            }
+          }
+        } else if (clockSub == ClockSub::TIMER) {
+          if (hit(tx, ty, 12, eY + 40, 52, 20)) {
+            clockTimerSec = constrain(clockTimerSec - 60, 10, 86400); changed = true;
+          } else if (hit(tx, ty, 68, eY + 40, 52, 20)) {
+            clockTimerSec = constrain(clockTimerSec + 60, 10, 86400); changed = true;
+          } else if (hit(tx, ty, 124, eY + 40, 52, 20)) {
+            clockTimerSec = constrain(clockTimerSec - 10, 10, 86400); changed = true;
+          } else if (hit(tx, ty, 180, eY + 40, 52, 20)) {
+            clockTimerSec = constrain(clockTimerSec + 10, 10, 86400); changed = true;
+          } else if (hit(tx, ty, 12, eY + 64, 220, 18)) {
+            msg = timeToolsStartTimerUi(clockTimerSec, "Timer");
+            if (msg.indexOf("Sorry") < 0) msg = "Timer started";
+            changed = true;
+          } else if (hit(tx, ty, 14, listY + 20, 212, maxRows * 22)) {
+            int row = (ty - (listY + 20)) / 22;
+            if (row >= 0 && row < maxRows && row < timeToolsTimerCount() &&
+                hit(tx, ty, 206, listY + 20 + row * 22 + 1, 18, 18)) {
+              timeToolsRemoveTimer(row);
+              msg = "Timer cancelled";
+              changed = true;
+            }
+          }
+        } else {
+          bool swRunning = false;
+          timeToolsStopwatchText(swRunning);
+          if (hit(tx, ty, 12, eY + 52, 96, 24)) {
+            timeToolsStopwatchUi(swRunning ? "stop" : "start");
+            msg = swRunning ? "Stopwatch paused" : "Stopwatch started";
+            changed = true;
+          } else if (hit(tx, ty, 114, eY + 52, 54, 24)) {
+            msg = timeToolsStopwatchUi("lap");
+            changed = true;
+          } else if (hit(tx, ty, 174, eY + 52, 58, 24)) {
+            timeToolsStopwatchUi("reset");
+            msg = "Stopwatch reset";
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        if (msg.length()) clockFlash(msg);
+        refreshHudData();
+        drawClockScreen();
+        drawNavBar();
+      }
+      break;
+    }
 
     case HudTab::SYSTEM:
       if (hit(tx, ty, 8, 68, 110, 26)) {

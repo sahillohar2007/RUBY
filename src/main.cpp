@@ -48,6 +48,7 @@
 #include "hardware_registry.h"
 #include "proactive.h"
 #include "suggestions.h"
+#include "time_tools.h"
 #include "remote_devices.h"
 #include "scenes.h"
 #include "agent.h"
@@ -630,6 +631,7 @@ void setup() {
   Serial.begin(115200);
   ltmLoad();          // also mounts LittleFS
   proactiveBegin();
+  timeToolsBegin();
   agentTasksBegin();  // restore persisted goal state
   delay(1000);
 
@@ -1750,6 +1752,13 @@ static bool isSttSwitchPhrase(const String& text, bool& useGroq) {
 }
 
 String askRuby(const String& userText) {
+  // Alarms/timers/stopwatch and alarm dismissal take top priority (on-device).
+  String timeReply;
+  if (timeToolsHandleUtterance(userText, timeReply)) {
+    memoryAdd(userText, timeReply);
+    return timeReply;
+  }
+
   // Deterministic intents first: no LLM router, so ordinary chat has zero overhead.
   AgentTaskIntent intent = agentTaskIntent(userText);
   if (intent == AgentTaskIntent::Stop) {
@@ -2065,6 +2074,15 @@ void loop() {
 
   // Periodic temperature refresh (10 min) while idle, for the HUD tile.
   if (!speechPlaying() && !buttonPressed && !followUpActive) maybeRefreshWeather();
+
+  // Alarms and timers fire even during quiet hours, before goals/proactive chatter.
+  if (!buttonPressed && !followUpActive) {
+    String tickSpeech;
+    if (timeToolsTick(tickSpeech) && tickSpeech.length() > 0) {
+      speakWithSarvamTTS(tickSpeech);
+      return;
+    }
+  }
 
   // Goal-driven tick runs only while idle, before proactive chatter.
   if (!buttonPressed && !followUpActive) {

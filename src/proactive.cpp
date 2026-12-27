@@ -1,5 +1,6 @@
 #include "proactive.h"
 #include "suggestions.h"
+#include "time_tools.h"
 #include "schedule_logic.h"
 #include <LittleFS.h>
 #include <ArduinoJson.h>
@@ -228,7 +229,7 @@ String proactivePromptText() {
              "<<ROUTINE:name|on>>, name = water, morning, night or nudge. To change the wake up time, only when asked, use "
              "<<WAKE:HH:MM>> (24-hour). Nothing is spoken from 22:30 to the wake up time except good night, so warn "
              "the user if a reminder falls then.\n";
-  p += suggestionsPromptText();
+  p += suggestionsPromptText() + timeToolsPromptText();
   char w[48];
   snprintf(w, sizeof(w), "Wake up time: %02d:%02d\nPending reminders:\n", wakeMin / 60, wakeMin % 60);
   p += w;

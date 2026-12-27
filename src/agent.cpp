@@ -2,6 +2,7 @@
 #include "remote_devices.h"
 #include "scenes.h"
 #include "proactive.h"
+#include "time_tools.h"
 #include "hardware_registry.h"
 #include "rgb_led.h"
 
@@ -48,7 +49,9 @@ AgentTagClass agentClassifyTag(const String& body) {
 
   // Non-physical actions: reminders, memory (SEARCH runs deterministically before the LLM call)
   if (f[0] == "REMIND" || f[0] == "CANCEL" || f[0] == "ROUTINE" || f[0] == "WAKE" ||
-      f[0] == "SUGGEST" || f[0] == "REMEMBER" || f[0] == "FORGET") {
+      f[0] == "SUGGEST" || f[0] == "ALARM" || f[0] == "ALARM_CANCEL" ||
+      f[0] == "TIMER" || f[0] == "TIMER_CANCEL" || f[0] == "STOPWATCH" ||
+      f[0] == "REMEMBER" || f[0] == "FORGET") {
     return f[1].length() ? AgentTagClass::Allowed : AgentTagClass::Reject;
   }
 
@@ -146,6 +149,16 @@ int agentRunTags(String& text, AgentStep* steps, int maxSteps) {
                   : body.startsWith("ROUTINE:") ? "change the routine"
                   : body.startsWith("SUGGEST:") ? "change the suggestion setting" : "change the wake up time";
       if (!addStep(steps, n, maxSteps, what, ok, ok ? String("saved") : String("it could not be saved, the time or wording may be unclear"))) overflow = true;
+    } else if (body.startsWith("ALARM:") || body.startsWith("ALARM_CANCEL:") ||
+               body.startsWith("TIMER:") || body.startsWith("TIMER_CANCEL:") ||
+               body.startsWith("STOPWATCH:")) {
+      String res = timeToolsProcessTag(body);
+      String what = body.startsWith("ALARM_CANCEL:") ? "cancel the alarm"
+                  : body.startsWith("ALARM:")        ? "set the alarm"
+                  : body.startsWith("TIMER_CANCEL:") ? "cancel the timer"
+                  : body.startsWith("TIMER:")        ? "set the timer" : "control the stopwatch";
+      bool ok = res.indexOf("Sorry") < 0;
+      if (!addStep(steps, n, maxSteps, what, ok, ok ? String("saved") : res)) overflow = true;
     } else if (body.startsWith("REMEMBER:") || body.startsWith("FORGET:") || body == "FORGET_ALL") {
       String what, detail;
       bool ok = memoryApplyTag(body, what, detail);

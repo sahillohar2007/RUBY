@@ -72,7 +72,8 @@ enum class HudTab : uint8_t {
   CHAT = 1,
   DEVICES = 2,
   REMIND = 3,
-  SYSTEM = 4,
+  CLOCK = 4,
+  SYSTEM = 5,
 };
 
 enum class RubyState : uint8_t {
