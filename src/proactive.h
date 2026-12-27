@@ -6,6 +6,9 @@
 struct ProactiveEvent {
   String instruction;   // what to ask the LLM to say
   String fallback;      // spoken if the LLM call fails ("" = stay silent)
+  String suggestionKey; // non-empty when this is a deterministic context suggestion
+  String actionTag;     // "<<REMOTE:...>>" to run if the user clearly says yes
+  String actionLabel;   // friendly device name for the confirmation
 };
 
 int  proactiveWakeMinute();                     // quiet hours end at this minute of day

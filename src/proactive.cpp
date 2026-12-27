@@ -1,4 +1,5 @@
 #include "proactive.h"
+#include "suggestions.h"
 #include "schedule_logic.h"
 #include <LittleFS.h>
 #include <ArduinoJson.h>
@@ -57,6 +58,7 @@ static void save() {
 }
 
 void proactiveBegin() {
+  suggestionsBegin();
   File f = LittleFS.open(PRO_FILE, "r");
   if (!f) return;
   JsonDocument doc;
@@ -120,7 +122,8 @@ bool proactiveNext(ProactiveEvent& ev) {
     int slot = waterSlotDue(mod);
     if (morningOn && lastMorning != day && isDueNow(mod, wakeMin)) {
       lastMorning = day; found = true;
-      ev.instruction = "Say good morning. Mention today's plans only if the saved facts clearly show them.";
+      ev.instruction = "Say good morning. Mention today's plans only if the saved facts clearly show them." +
+                       suggestionsMorningLine(day);
       ev.fallback = "Good morning.";
     } else if (waterOn && slot >= 0 && lastWater != day * 1440 + slot) {
       lastWater = day * 1440 + slot; found = true;
@@ -133,6 +136,10 @@ bool proactiveNext(ProactiveEvent& ev) {
       ev.fallback = "";
     }
   }
+
+  // 3) Context suggestions (weather / ambient light / late night); they obey
+  //    quiet hours themselves so serial simulation can be tested at any hour.
+  if (!found) found = suggestionsNext(day, mod, ev);
 
   if (found) { lastSpokeMs = millis(); save(); }
   return found;
@@ -195,6 +202,9 @@ String proactiveProcessTags(const String& in) {
       else if (name == "night") nightOn = on;
       else if (name == "nudge") nudgeOn = on;
       changed = true;
+    } else if (tag.startsWith("SUGGEST:")) {
+      out += suggestionsProcessTag(tag.substring(8));
+      changed = true;
     } else {
       out += in.substring(s, e + 2);   // hardware tag etc., keep it
     }
@@ -218,6 +228,7 @@ String proactivePromptText() {
              "<<ROUTINE:name|on>>, name = water, morning, night or nudge. To change the wake up time, only when asked, use "
              "<<WAKE:HH:MM>> (24-hour). Nothing is spoken from 22:30 to the wake up time except good night, so warn "
              "the user if a reminder falls then.\n";
+  p += suggestionsPromptText();
   char w[48];
   snprintf(w, sizeof(w), "Wake up time: %02d:%02d\nPending reminders:\n", wakeMin / 60, wakeMin % 60);
   p += w;

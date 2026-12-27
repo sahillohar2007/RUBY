@@ -15,6 +15,7 @@
 #include "proactive.h"
 #include "schedule_logic.h"
 #include "ldr_sensor.h"
+#include "suggestions.h"
 
 extern int rubyLongTermFactCount();
 extern int rubyLongTermFactMax();
@@ -429,6 +430,8 @@ void displayHudBegin() {
   lastColonMs = lastFrameMs;
 }
 
+static void handleSingleCharCommand(char c);
+
 static String remoteSerialLine;
 static bool remoteSerialReading = false;
 static unsigned long remoteSerialLastMs = 0;
@@ -440,10 +443,11 @@ static void dispatchSerialLine() {
   remoteSerialReading = false;
   if (!line.length()) return;
   if (line.length() == 1) {
-    // Bare 'r' (with no line ending) keeps the old Reminders-tab shortcut.
-    hud.tab = HudTab::REMIND; redrawAll();
+    // Bare 'r'/'s' (with no line ending) keep the old tab shortcuts.
+    handleSingleCharCommand(line[0]);
   } else {
-    remoteHandleSerial(line);
+    if (line.startsWith("remote")) remoteHandleSerial(line);
+    else if (line.startsWith("suggest")) suggestionsHandleSerial(line);
   }
 }
 
@@ -476,11 +480,14 @@ static void handleSerialCommands() {
     if (remoteSerialReading) {
       if (c == '\r') continue;
       if (c == '\n') { dispatchSerialLine(); continue; }
-      if (remoteSerialLine.length() == 1 && c != 'e' && c != 'E') {
-        // Not "remote ...": keep 'r' as the Reminders-tab shortcut.
+      bool isRemotePrefix = remoteSerialLine[0] == 'r' || remoteSerialLine[0] == 'R';
+      bool matchesWord = isRemotePrefix ? (c == 'e' || c == 'E') : (c == 'u' || c == 'U');
+      if (remoteSerialLine.length() == 1 && !matchesWord) {
+        // Not "remote ..." or "suggest ...": keep the single-letter tab shortcut.
+        char first = remoteSerialLine[0];
         remoteSerialReading = false;
         remoteSerialLine = "";
-        handleSingleCharCommand('r');
+        handleSingleCharCommand(first);
         handleSingleCharCommand(c);
         continue;
       }
@@ -488,10 +495,10 @@ static void handleSerialCommands() {
       remoteSerialLastMs = millis();
       continue;
     }
-    if (c == 'r' || c == 'R') {
-      // 'r' alone = Reminders tab; "remote ..." = remote config CLI.
+    if (c == 'r' || c == 'R' || c == 's' || c == 'S') {
+      // 'r'/'s' alone = tab shortcut; "remote ..." = remote CLI, "suggest ..." = suggestions CLI.
       remoteSerialReading = true;
-      remoteSerialLine = "r";
+      remoteSerialLine = String(c);
       remoteSerialLastMs = millis();
     } else {
       handleSingleCharCommand(c);

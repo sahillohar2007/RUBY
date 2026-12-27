@@ -47,6 +47,7 @@
 #endif
 #include "hardware_registry.h"
 #include "proactive.h"
+#include "suggestions.h"
 #include "remote_devices.h"
 #include "scenes.h"
 #include "agent.h"
@@ -1412,10 +1413,66 @@ static float gWeatherTempC = NAN;
 static unsigned long gWeatherLastMs = 0;
 static char gWeatherCity[24] = "";
 static const unsigned long WEATHER_REFRESH_MS = 10UL * 60UL * 1000UL;
+static float gTodayRainPop = NAN;
+static String gTodayCondition = "";
+static unsigned long gForecastLastMs = 0;
+static const unsigned long FORECAST_REFRESH_MS = 30UL * 60UL * 1000UL;
 
 float rubyWeatherTempC() { return gWeatherTempC; }
 const char* rubyWeatherCity() { return gWeatherCity; }
 bool rubyWeatherReady() { return !isnan(gWeatherTempC); }
+
+static void pushSuggestionWeather() {
+  if (isnan(gWeatherTempC)) return;
+  time_t epoch = time(nullptr);
+  if (epoch <= 1700000000) epoch = 0;
+  suggestionsSetWeather(gWeatherTempC, gTodayRainPop, gTodayCondition.c_str(), epoch);
+}
+
+// Compact 24-hour forecast for the home location (rain chance + condition),
+// used by the proactive suggestion engine without any extra LLM call.
+static void fetchTodayForecast(const String& location) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (String(OPENWEATHER_API_KEY).length() == 0 || location.length() == 0) return;
+  String url = String("https://api.openweathermap.org/data/2.5/forecast?q=") +
+               urlEncodeSpaces(location) + "&appid=" + OPENWEATHER_API_KEY +
+               "&units=metric&cnt=8";
+  HTTPClient http;
+  http.begin(url);
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+  int code = http.GET();
+  if (code == 200) {
+    JsonDocument filter;
+    filter["list"][0]["pop"] = true;
+    filter["list"][0]["weather"][0]["description"] = true;
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter))) {
+      float pop = 0.0f;
+      String cond = "";
+      for (JsonObject e : doc["list"].as<JsonArray>()) {
+        float p = e["pop"] | 0.0f;
+        if (p > pop) pop = p;
+        String d = String((const char*)(e["weather"][0]["description"] | ""));
+        d.toLowerCase();
+        bool rainy = d.indexOf("rain") >= 0 || d.indexOf("drizzle") >= 0 ||
+                     d.indexOf("shower") >= 0 || d.indexOf("thunder") >= 0;
+        if (rainy || cond.length() == 0) cond = d;
+      }
+      gTodayRainPop = pop * 100.0f;
+      gTodayCondition = cond;
+      gForecastLastMs = millis();
+      pushSuggestionWeather();
+      Serial.printf("[weather] today forecast: rain %.0f%%, condition=%s\n", gTodayRainPop,
+                    cond.length() ? cond.c_str() : "(none)");
+    } else {
+      Serial.println("[weather] today forecast JSON parse failed");
+    }
+  } else {
+    Serial.printf("[weather] today forecast HTTP error: %d\n", code);
+  }
+  http.end();
+}
 
 static String fetchOpenWeather(const String& location) {
   if (String(OPENWEATHER_API_KEY).length() == 0) {
@@ -1478,9 +1535,15 @@ static void maybeRefreshWeather() {
   loc.trim();
   if (loc.length() == 0) return; // no default; will refresh on a voice weather query
   unsigned long now = millis();
-  if (gWeatherLastMs != 0 && (now - gWeatherLastMs) < WEATHER_REFRESH_MS) return;
+  bool needCur = gWeatherLastMs == 0 || (now - gWeatherLastMs) >= WEATHER_REFRESH_MS;
+  bool needFc = gForecastLastMs == 0 || (now - gForecastLastMs) >= FORECAST_REFRESH_MS;
+  if (!needCur && !needFc) return;
   Serial.println(String("[weather] refreshing: ") + loc);
-  fetchOpenWeather(loc);
+  if (needCur) {
+    fetchOpenWeather(loc);
+    pushSuggestionWeather();
+  }
+  if (needFc) fetchTodayForecast(loc);
 }
 
 static bool isForecastQuery(const String& text) {
@@ -1712,6 +1775,14 @@ String askRuby(const String& userText) {
                       : "Switched to Sarvam speech recognition.";
   }
 
+  String optOutConfirm;
+  if (suggestionsHandleOptOut(userText, optOutConfirm)) return optOutConfirm;
+
+  // Answer to a proactive suggestion? Only a clear yes sends the tagged command.
+  SuggestionReply sugReply = suggestionsEvaluateReply(userText);
+  String forcedReply = "";
+  if (sugReply.yes && sugReply.tag.length()) forcedReply = sugReply.confirm + " " + sugReply.tag;
+
   // Decide hardware/search routing in code (one LLM call per turn).
   bool needDevice = looksLikeDeviceRequest(userText) ||
                     (memCount > 0 && hasHardwareTag(memTurns[memCount - 1].assistant) && looksLikeHardwareFollowUp(userText));
@@ -1730,6 +1801,7 @@ String askRuby(const String& userText) {
                 : (low.indexOf("tomorrow") >= 0 || low.indexOf("next 2") >= 0) ? 2 : 3;
     bool skipToday = low.indexOf("tomorrow") >= 0 && low.indexOf("today") < 0;
     String wx = forecast ? fetchOpenWeatherForecast(loc, maxDays, skipToday) : fetchOpenWeather(loc);
+    if (!forecast && loc.equalsIgnoreCase(String(OPENWEATHER_LOCATION))) pushSuggestionWeather();
     if (wx == "WEATHER_NOT_FOUND") {
       return "I couldn't find weather for " + (loc.length() ? loc : String("that location")) + ". Try saying the city name.";
     } else if (wx.length() > 0) {
@@ -1748,7 +1820,8 @@ String askRuby(const String& userText) {
     searchContext = results.length() > 0 ? results : String("NO_RESULTS");
   }
   Serial.printf("[route] device=%d search=%d\n", needDevice ? 1 : 0, searchContext.length() ? 1 : 0);
-  String reply = askGroq(userText, searchContext, needDevice);
+  String reply = forcedReply.length() ? forcedReply : askGroq(userText, searchContext, needDevice);
+  if (forcedReply.length()) memoryAdd(userText, reply);
 
   // Safety: never speak a leftover internal tag (older prompts could emit these).
   reply.replace("<<DEVICES>>", "");
@@ -1951,8 +2024,10 @@ void loop() {
   bool touchReset = displayHudTakeResetRequest();
   if (touchReset) {
     rubyResetSession();
+    suggestionsNoteNoReply();
   } else if (touchStop) {
     rubyStopSpeaking();
+    suggestionsNoteNoReply();
     followUpActive = false;
     resumeWakeWordListening();
   }
@@ -1979,6 +2054,7 @@ void loop() {
       unsigned long t0 = millis();
       while (speechPlaying() && millis() - t0 < 1200) delay(10);
       followUpActive = false;
+      suggestionsNoteNoReply();
       bargeIn = true;
       Serial.println("Barge-in: playback interrupted.");
     } else {
@@ -2002,11 +2078,13 @@ void loop() {
   // Proactive mode: only while idle, then listen for a reply without "Hey Ruby"
   ProactiveEvent ev;
   if (!buttonPressed && !followUpActive && proactiveNext(ev)) {
-    String msg = composeProactive(ev);
+    // Context suggestions use exact wording (and need no LLM round-trip).
+    String msg = ev.suggestionKey.length() ? ev.fallback : composeProactive(ev);
     if (msg.length() > 0) {
       if (memCount > 0 && millis() - memLastUseMs > MEMORY_IDLE_RESET_MS) memoryClear();
       memoryAdd("(Ruby spoke first. Reason: " + ev.instruction + ")", msg);   // so "snooze that" makes sense
       speakWithSarvamTTS(msg);
+      if (ev.suggestionKey.length()) suggestionsArmReply();
       followUpActive = true;
       return;
     }
@@ -2014,6 +2092,10 @@ void loop() {
   bool wakeTriggered = touchTalk ||
                        (!bargeIn && !buttonPressed && !followUpActive && listenForWakeWord());   // blocks ~250 ms while listening
   bool inFollowUp    = !buttonPressed && followUpActive;
+
+  // Any new conversation started outside the follow-up window retires the
+  // pending suggestion (marked ignored, so it won't nag again today).
+  if (buttonPressed || wakeTriggered) suggestionsNoteNoReply();
 
   if (buttonPressed || wakeTriggered || inFollowUp) {
     bool answered = false;
@@ -2067,6 +2149,7 @@ void loop() {
       }
     } else {
       Serial.println(inFollowUp ? "No follow-up heard." : "Too short, ignored.");
+      if (inFollowUp) suggestionsNoteNoReply();
     }
 
 #if FOLLOWUP_ENABLED

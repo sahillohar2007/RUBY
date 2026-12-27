@@ -48,7 +48,7 @@ AgentTagClass agentClassifyTag(const String& body) {
 
   // Non-physical actions: reminders, memory (SEARCH runs deterministically before the LLM call)
   if (f[0] == "REMIND" || f[0] == "CANCEL" || f[0] == "ROUTINE" || f[0] == "WAKE" ||
-      f[0] == "REMEMBER" || f[0] == "FORGET") {
+      f[0] == "SUGGEST" || f[0] == "REMEMBER" || f[0] == "FORGET") {
     return f[1].length() ? AgentTagClass::Allowed : AgentTagClass::Reject;
   }
 
@@ -136,13 +136,15 @@ int agentRunTags(String& text, AgentStep* steps, int maxSteps) {
       String detail;
       bool ok = scenesAllOff(detail);
       if (!addStep(steps, n, maxSteps, "turn everything off", ok, detail)) overflow = true;
-    } else if (body.startsWith("REMIND:") || body.startsWith("CANCEL:") || body.startsWith("ROUTINE:") || body.startsWith("WAKE:")) {
+    } else if (body.startsWith("REMIND:") || body.startsWith("CANCEL:") || body.startsWith("ROUTINE:") ||
+               body.startsWith("WAKE:") || body.startsWith("SUGGEST:")) {
       String res = proactiveProcessTags("<<" + body + ">>");
       // proactiveProcessTags() prepends a space before its "Sorry, ..." failure text
       bool ok = res.indexOf("Sorry") < 0;
       String what = body.startsWith("REMIND:")  ? "set the reminder"
                   : body.startsWith("CANCEL:")  ? "cancel the reminder"
-                  : body.startsWith("ROUTINE:") ? "change the routine" : "change the wake up time";
+                  : body.startsWith("ROUTINE:") ? "change the routine"
+                  : body.startsWith("SUGGEST:") ? "change the suggestion setting" : "change the wake up time";
       if (!addStep(steps, n, maxSteps, what, ok, ok ? String("saved") : String("it could not be saved, the time or wording may be unclear"))) overflow = true;
     } else if (body.startsWith("REMEMBER:") || body.startsWith("FORGET:") || body == "FORGET_ALL") {
       String what, detail;
