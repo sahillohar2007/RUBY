@@ -448,8 +448,8 @@ public:
 #define I2S_SPK_PORT  I2S_NUM_1
 
 // ---------------- Push-to-talk button ----------------
-#define BUTTON_PIN    9      // wire button between GPIO9 and GND, uses internal pull-up
-#define LISTEN_LED_PIN 14      // listening indicator LED, controlled only by the firmware
+#define BUTTON_PIN    14      // wire button between GPIO14 and GND, uses internal pull-up
+#define LISTEN_LED_PIN 9      // listening indicator LED, controlled only by the firmware
 static inline void setListeningLed(bool on) { digitalWrite(LISTEN_LED_PIN, on ? HIGH : LOW); }
 
 #define SAMPLE_RATE       16000

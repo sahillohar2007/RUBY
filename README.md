@@ -4,7 +4,7 @@ This project is a PlatformIO conversion of the uploaded Arduino sketch for an ES
 
 ## Hardware profile
 
-The default environment targets an ESP32-S3 board with **OPI PSRAM**, because the firmware allocates the recording buffer and streamed TTS buffer with `ps_malloc()`. The default registry board profile is `freenove_esp32_s3_wroom`, which describes an 8 MB flash / 8 MB PSRAM ESP32-S3 WROOM configuration. If the physical board is a different ESP32-S3 PSRAM module, select or add the matching PlatformIO board definition before flashing.
+The default environment targets an ESP32-S3 board with **OPI PSRAM**, because the firmware allocates the recording buffer and streamed TTS buffer with `ps_malloc()`. The `esp32-s3-psram` environment uses the `freenove_esp32_s3_wroom` board profile with a 16 MB flash / OPI PSRAM partition table (`default_16MB.csv`), matching the physical N16R8 board. If the physical board is a different ESP32-S3 PSRAM module, select or add the matching PlatformIO board definition before flashing.
 
 | Function | GPIO | Notes |
 |---|---:|---|
@@ -14,8 +14,9 @@ The default environment targets an ESP32-S3 board with **OPI PSRAM**, because th
 | MAX98357A BCLK | 15 | I2S speaker, I2S1 |
 | MAX98357A LRC | 16 | I2S speaker, I2S1 |
 | MAX98357A DIN | 17 | I2S speaker, I2S1 |
-| Push-to-talk button | 9 | Button connects GPIO9 to GND; internal pull-up enabled |
-| Listening indicator LED | 14 | Firmware-only indicator (reserved) |
+| Push-to-talk button | 14 | Button connects GPIO14 to GND; internal pull-up enabled |
+| Listening indicator LED | 9 | Firmware-only indicator (reserved) |
+| Ambient light (LDR) | 1 | ADC1, read-only context for the assistant (22k divider) |
 | Onboard RGB LED | 48 | One WS2812 pixel |
 | Default servo pin | 18 | Servo component fallback pin; GPIO 11 is TFT MOSI |
 | TFT SPI | 10, 11, 12, 21, 47 | ST7789 CS, MOSI, SCK, D/C, reset |
@@ -42,7 +43,17 @@ The successful validation build used:
 pio run -e esp32-s3-psram
 ```
 
-The resulting firmware compiled successfully with approximately 50% of the available application flash and 21% of internal SRAM used. These figures are compile-time image statistics; they do not replace runtime validation on the actual board and peripherals.
+The resulting firmware compiled successfully with approximately 27% of the available application flash and 22% of internal SRAM used. These figures are compile-time image statistics; they do not replace runtime validation on the actual board and peripherals.
+
+This repository also contains the ESP32 relay slave as a separate PlatformIO project under `relay_slave/`. Each project has its own `platformio.ini`, so PlatformIO builds only the project whose folder you run from (or pass with `-d`):
+
+```bash
+pio run -e esp32-s3-psram -t upload        # Ruby master (COM9)
+pio run -d relay_slave -e esp32dev -t upload  # Relay slave (COM3)
+pio run -d relay_slave -t upload -t monitor   # optional: slave serial config
+```
+
+See [Remote relays](#remote-relays-esp-now) for the serial configuration commands of both boards.
 
 ## Refactoring changes
 
@@ -59,8 +70,53 @@ The original component separation is preserved: hardware registration, GPIO disp
 - **Wake word & barge-in:** On-device Edge Impulse keyword spotting (`"ruby"`) with energy-based VAD command capture, 15 s follow-up window, and streaming TTS playback (`WavStreamPlayer`) with barge-in.
 - **STT/LLM routing:** Groq `whisper-large-v3-turbo` STT primary with Sarvam `saaras:v4` transliteration fallback, deterministic routing (device / Tavily web search / goal / status / stop), and role-based LLM failover (`Converser`, `Planner`, `Reviewer`, `Proactive`) in `src/groq_client.cpp`. Note that Groq Whisper returns text without a language code, so `detectedLanguageCode` defaults to `en-IN` unless Sarvam STT is active.
 - **Autonomous goals & proactive mode:** Persistent goals in `/tasks.json` (`src/agent_tasks.cpp`), reminders/routines/quiet hours in `/reminders.json` (`src/proactive.cpp`), and closed-loop action verification/retry in `src/agent.cpp`.
-- **ESP-NOW remote devices & scenes:** Remote device control (`relay` configured in `src/remote_devices.cpp`) with retries/ACK and the `<<ALL_OFF>>` scene (`src/scenes.cpp`).
-- **Touchscreen HUD:** The 240x320 ST7789/XPT2046 display provides Home, Chat, Devices, Reminders, and System views. It reads live assistant, network, memory, reminder, goal, LED, relay, and servo state; supported touch controls operate the corresponding Ruby features.
+- **ESP-NOW remote devices & scenes:** Name-based multi-relay registry with retries/ACK (`src/remote_devices.cpp`) and the `<<ALL_OFF>>` scene (`src/scenes.cpp`). Built-in defaults are `lamp` ("Desk Lamp") and `charger` ("Charger") on one slave board; see "Remote relays" below for adding more without recompiling.
+- **Ambient light context:** GPIO 1 LDR (`src/ldr_sensor.cpp`) feeds a read-only light level into the LLM prompt on every turn and into HUD diagnostics. It does not switch relays by itself.
+- **Touchscreen HUD:** The 240x320 ST7789/XPT2046 display provides Home, Chat, Devices, Reminders, and System views. It reads live assistant, network, memory, reminder, goal, LED, LDR, remote relay, and servo state; supported touch controls operate the corresponding Ruby features.
+
+## Remote relays (ESP-NOW)
+
+One ESP32 slave board can expose multiple named relay channels over ESP-NOW. Both sides are configured over Serial / NVS or LittleFS — no firmware edits are needed to add relays (up to 8 channels on each side).
+
+Current defaults: `lamp` (GPIO 15, active-low) and `charger` (GPIO 4, active-low), both on slave MAC `B0:CB:D8:E2:22:A4`, Wi-Fi SSID `Sahil`. Voice tags are `<<REMOTE:<name>|on>>` and `<<REMOTE:<name>|off>>`; the HUD DEVICES tab renders the first two devices and shows `+N more via voice` for any extras.
+
+**Slave board** (`relay_slave/`, serial at 115200 baud, COM3) — settings persist in NVS:
+
+```
+help
+mac
+list                              # show channels, pins, active-low, SSID
+set wifi Sahil
+set 3 name fan pin 13 low 1       # add/configure channel 3
+save                              # persist to NVS
+reset                             # restore built-in defaults
+```
+
+**Ruby master** (serial at 115200 baud) — settings persist in LittleFS `/remotes.json`:
+
+```
+remote help
+remote list
+remote add <name> <aa:bb:cc:dd:ee:ff> [label]   # add or update, saves automatically
+remote remove <name>                            # delete, saves automatically
+remote save                                     # write current registry to /remotes.json
+remote reload                                   # re-read /remotes.json
+remote reset                                    # delete /remotes.json, restore built-ins
+```
+
+Example adding a third relay named `fan` on the same slave board:
+
+```
+remote add fan B0:CB:D8:E2:22:A4 "Ceiling Fan"
+```
+
+`/remotes.json` can also be edited or uploaded directly; it has the same shape as the file written by `remote save`:
+
+```json
+{"devices":[{"name":"lamp","label":"Desk Lamp","mac":"B0:CB:D8:E2:22:A4"},{"name":"charger","label":"Charger","mac":"B0:CB:D8:E2:22:A4"}]}
+```
+
+Legacy single-letter serial shortcuts (`h`, `c`, `d`, `r`, `s`, `t`, `i`, `l`) still work, with or without a newline.
 
 ## Conversation memory
 

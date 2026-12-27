@@ -403,29 +403,77 @@ void displayHudBegin() {
   lastColonMs = lastFrameMs;
 }
 
+static String remoteSerialLine;
+static bool remoteSerialReading = false;
+static unsigned long remoteSerialLastMs = 0;
+
+static void dispatchSerialLine() {
+  String line = remoteSerialLine;
+  line.trim();
+  remoteSerialLine = "";
+  remoteSerialReading = false;
+  if (!line.length()) return;
+  if (line.length() == 1) {
+    // Bare 'r' (with no line ending) keeps the old Reminders-tab shortcut.
+    hud.tab = HudTab::REMIND; redrawAll();
+  } else {
+    remoteHandleSerial(line);
+  }
+}
+
+static void handleSingleCharCommand(char c) {
+  if (c == 't' || c == 'T') {
+    hud.touchDebug = !hud.touchDebug;
+    Serial.printf("[HUD] Touch dot debug: %s\n", hud.touchDebug ? "ON" : "OFF");
+  } else if (c == 'i' || c == 'I') {
+    displayInverted = !displayInverted;
+    tft.invertDisplay(displayInverted);
+    Serial.printf("[HUD] Display invert: %s\n", displayInverted ? "ON" : "OFF");
+  } else if (c == 'h' || c == 'H') {
+    hud.tab = HudTab::HOME; redrawAll();
+  } else if (c == 'c' || c == 'C') {
+    hud.tab = HudTab::CHAT; redrawAll();
+  } else if (c == 'd' || c == 'D') {
+    hud.tab = HudTab::DEVICES; redrawAll();
+  } else if (c == 'r' || c == 'R') {
+    hud.tab = HudTab::REMIND; redrawAll();
+  } else if (c == 's' || c == 'S') {
+    hud.tab = HudTab::SYSTEM; redrawAll();
+  } else if (c == 'l' || c == 'L') {
+    ldrPrintStatus();
+  }
+}
+
 static void handleSerialCommands() {
   while (Serial.available() > 0) {
     const char c = (char)Serial.read();
-    if (c == 't' || c == 'T') {
-      hud.touchDebug = !hud.touchDebug;
-      Serial.printf("[HUD] Touch dot debug: %s\n", hud.touchDebug ? "ON" : "OFF");
-    } else if (c == 'i' || c == 'I') {
-      displayInverted = !displayInverted;
-      tft.invertDisplay(displayInverted);
-      Serial.printf("[HUD] Display invert: %s\n", displayInverted ? "ON" : "OFF");
-    } else if (c == 'h' || c == 'H') {
-      hud.tab = HudTab::HOME; redrawAll();
-    } else if (c == 'c' || c == 'C') {
-      hud.tab = HudTab::CHAT; redrawAll();
-    } else if (c == 'd' || c == 'D') {
-      hud.tab = HudTab::DEVICES; redrawAll();
-    } else if (c == 'r' || c == 'R') {
-      hud.tab = HudTab::REMIND; redrawAll();
-    } else if (c == 's' || c == 'S') {
-      hud.tab = HudTab::SYSTEM; redrawAll();
-    } else if (c == 'l' || c == 'L') {
-      ldrPrintStatus();
+    if (remoteSerialReading) {
+      if (c == '\r') continue;
+      if (c == '\n') { dispatchSerialLine(); continue; }
+      if (remoteSerialLine.length() == 1 && c != 'e' && c != 'E') {
+        // Not "remote ...": keep 'r' as the Reminders-tab shortcut.
+        remoteSerialReading = false;
+        remoteSerialLine = "";
+        handleSingleCharCommand('r');
+        handleSingleCharCommand(c);
+        continue;
+      }
+      if (remoteSerialLine.length() < 160) remoteSerialLine += c;
+      remoteSerialLastMs = millis();
+      continue;
     }
+    if (c == 'r' || c == 'R') {
+      // 'r' alone = Reminders tab; "remote ..." = remote config CLI.
+      remoteSerialReading = true;
+      remoteSerialLine = "r";
+      remoteSerialLastMs = millis();
+    } else {
+      handleSingleCharCommand(c);
+    }
+  }
+  // Serial Monitor "No line ending": dispatch once typing pauses.
+  if (remoteSerialReading && millis() - remoteSerialLastMs >= 700UL) {
+    dispatchSerialLine();
   }
 }
 

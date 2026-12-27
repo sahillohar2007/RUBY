@@ -16,6 +16,7 @@ struct RemoteDevice {
 static constexpr int MAX_REMOTE_DEVICES = 8;
 static RemoteDevice devices[MAX_REMOTE_DEVICES];
 static int deviceCount = 0;
+static bool espNowReady = false;
 
 static volatile bool gotReply = false;
 static volatile uint16_t waitingSeq = 0;
@@ -154,6 +155,7 @@ void remoteBegin() {
   WiFi.setSleep(false);   // modem sleep can make Ruby miss replies
   if (esp_now_init() != ESP_OK) { Serial.println("ESP-NOW init failed."); return; }
   esp_now_register_recv_cb(onReceive);
+  espNowReady = true;
   registerPeers();
 }
 
@@ -252,9 +254,159 @@ const char* remoteLabel(int index) { return (index >= 0 && index < deviceCount) 
 int remoteStateByIndex(int index) { return (index >= 0 && index < deviceCount) ? devices[index].state : -1; }
 
 bool remoteReload() {
-  // Reload config only (peers already added; existing peers remain). Safe to call before remoteBegin? no.
   loadDefaults();
   bool ok = loadFromFile();
   Serial.println(ok ? "[remote] reloaded /remotes.json" : "[remote] reload failed, using defaults");
+  if (espNowReady) registerPeers();
   return ok;
+}
+
+// ---------- Serial configuration CLI (no recompile needed to add relays) ----------
+
+static bool saveToFile() {
+  JsonDocument doc;
+  JsonArray arr = doc["devices"].to<JsonArray>();
+  for (int i = 0; i < deviceCount; i++) {
+    JsonObject o = arr.add<JsonObject>();
+    o["name"] = devices[i].name;
+    o["label"] = devices[i].label;
+    o["mac"] = macToString(devices[i].mac);
+  }
+  File f = LittleFS.open("/remotes.json", "w");
+  if (!f) {
+    Serial.println("[remote] save failed: could not open /remotes.json");
+    return false;
+  }
+  size_t written = serializeJson(doc, f);
+  f.close();
+  Serial.printf("[remote] saved %d device(s) to /remotes.json (%u bytes)\n",
+                deviceCount, (unsigned)written);
+  return written > 0;
+}
+
+static bool validName(const String& s) {
+  if (s.length() < 1 || s.length() >= (int)sizeof(devices[0].name)) return false;
+  for (int i = 0; i < (int)s.length(); i++) {
+    char c = s.charAt(i);
+    if (!isalnum((unsigned char)c) && c != '_' && c != '-') return false;
+  }
+  return true;
+}
+
+static int splitArgs(const String& line, String out[], int maxArgs) {
+  int n = 0;
+  bool inTok = false, inQuotes = false;
+  for (int i = 0; i < (int)line.length() && n < maxArgs; i++) {
+    char c = line.charAt(i);
+    if (c == '"') {
+      if (!inTok) { out[n++] = ""; inTok = true; }
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && isspace((unsigned char)c)) { inTok = false; continue; }
+    if (!inTok) { out[n++] = ""; inTok = true; }
+    out[n - 1] += c;
+  }
+  return n;
+}
+
+static void printRemoteHelp() {
+  Serial.println("[remote] Serial commands (no recompile needed):");
+  Serial.println("  remote list");
+  Serial.println("  remote add <name> <aa:bb:cc:dd:ee:ff> [label]");
+  Serial.println("  remote remove <name>");
+  Serial.println("  remote save                     (write current registry to /remotes.json)");
+  Serial.println("  remote reload                   (re-read /remotes.json)");
+  Serial.println("  remote reset                    (delete /remotes.json, restore built-ins)");
+}
+
+void remoteHandleSerial(const String& line) {
+  String a[5];
+  int n = splitArgs(line, a, 5);
+  if (n < 2) { printRemoteHelp(); return; }
+  String cmd = a[1];
+  cmd.toLowerCase();
+
+  if (cmd == "help" || cmd == "?") {
+    printRemoteHelp();
+  } else if (cmd == "list") {
+    Serial.printf("[remote] %d device(s):\n", deviceCount);
+    for (int i = 0; i < deviceCount; i++) {
+      const char* st = devices[i].state < 0 ? "unknown" : (devices[i].state ? "on" : "off");
+      Serial.printf("  %d: %s (%s) mac=%s state=%s\n", i + 1, devices[i].name,
+                    devices[i].label, macToString(devices[i].mac).c_str(), st);
+    }
+  } else if (cmd == "add") {
+    if (n < 4 || !validName(a[2])) {
+      Serial.println("[remote] Usage: remote add <name> <aa:bb:cc:dd:ee:ff> [label]");
+      return;
+    }
+    uint8_t mac[6];
+    if (!parseMac(a[3].c_str(), mac)) {
+      Serial.println("[remote] Invalid MAC (use aa:bb:cc:dd:ee:ff)");
+      return;
+    }
+    String label = (n >= 5) ? a[4] : a[2];
+    if (label.length() >= sizeof(devices[0].label)) label = label.substring(0, sizeof(devices[0].label) - 1);
+
+    int idx = -1;
+    for (int i = 0; i < deviceCount; i++) {
+      if (strcasecmp(devices[i].name, a[2].c_str()) == 0) { idx = i; break; }
+    }
+    bool updated = (idx >= 0);
+    if (idx < 0) {
+      if (deviceCount >= MAX_REMOTE_DEVICES) {
+        Serial.printf("[remote] Full (%d max)\n", MAX_REMOTE_DEVICES);
+        return;
+      }
+      idx = deviceCount++;
+      devices[idx] = RemoteDevice{};
+    }
+    strlcpy(devices[idx].name, a[2].c_str(), sizeof(devices[idx].name));
+    strlcpy(devices[idx].label, label.c_str(), sizeof(devices[idx].label));
+    memcpy(devices[idx].mac, mac, 6);
+    devices[idx].state = -1;
+    devices[idx].used = true;
+
+    if (espNowReady) registerPeers();
+    Serial.printf("[remote] %s '%s' (%s) mac=%s\n", updated ? "updated" : "added",
+                  devices[idx].name, devices[idx].label, macToString(mac).c_str());
+    saveToFile();
+  } else if (cmd == "remove" || cmd == "del" || cmd == "delete") {
+    if (n < 3) { Serial.println("[remote] Usage: remote remove <name>"); return; }
+    int idx = -1;
+    for (int i = 0; i < deviceCount; i++) {
+      if (strcasecmp(devices[i].name, a[2].c_str()) == 0) { idx = i; break; }
+    }
+    if (idx < 0) {
+      Serial.printf("[remote] No device called '%s'\n", a[2].c_str());
+      return;
+    }
+    uint8_t oldMac[6];
+    memcpy(oldMac, devices[idx].mac, 6);
+    String name = devices[idx].name;
+    for (int i = idx; i + 1 < deviceCount; i++) devices[i] = devices[i + 1];
+    devices[--deviceCount] = RemoteDevice{};
+
+    // Drop the ESP-NOW peer only if no remaining device uses that MAC.
+    bool stillUsed = false;
+    for (int i = 0; i < deviceCount; i++)
+      if (macEqual(devices[i].mac, oldMac)) { stillUsed = true; break; }
+    if (espNowReady && !stillUsed) esp_now_del_peer(oldMac);
+
+    Serial.printf("[remote] removed '%s'\n", name.c_str());
+    saveToFile();
+  } else if (cmd == "save") {
+    saveToFile();
+  } else if (cmd == "reload") {
+    remoteReload();
+  } else if (cmd == "reset") {
+    if (LittleFS.exists("/remotes.json")) LittleFS.remove("/remotes.json");
+    loadDefaults();
+    if (espNowReady) registerPeers();
+    Serial.println("[remote] reset to built-in defaults (/remotes.json deleted)");
+  } else {
+    Serial.printf("[remote] Unknown command '%s'\n", a[1].c_str());
+    printRemoteHelp();
+  }
 }
