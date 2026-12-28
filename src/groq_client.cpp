@@ -11,7 +11,7 @@
 
 #define GROQ_ENDPOINT   "https://api.groq.com/openai/v1/chat/completions"
 #define GEMINI_ENDPOINT "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-#define GEMINI_MODEL_CHAT "gemini-3.5-flash-lite"
+#define GEMINI_MODEL_CHAT "gemini-flash-lite-latest"
 #define HOLD_DAILY_MS   (30UL * 60UL * 1000UL)
 #define HOLD_MINUTE_MS  (60UL * 1000UL)
 #define MAX_ATTEMPTS    6
@@ -179,51 +179,135 @@ static String recoverFailedGeneration(const String& errBody) {
   return gen;
 }
 
+// One function schema per action. A single flat ruby_action schema exposed all
+// 25 argument names at once, so Groq's qwen often emitted remote_set with
+// target/when/enabled instead of name/state, and validation rejected the whole
+// batch. Per-action schemas make the argument names unambiguous.
+struct ToolArg {
+  const char* name;
+  const char* type;             // "integer", "boolean", "string"
+  int minVal;                   // integer minimum
+  int maxVal;                   // integer maximum
+  int maxLen;                   // string maxLength
+  const char* const* enumValues;
+  int enumCount;
+  bool required;
+};
+#define T_INT(n, lo, hi)      { n, "integer", lo, hi, 0, nullptr, 0, true }
+#define T_OPT_INT(n, lo, hi)  { n, "integer", lo, hi, 0, nullptr, 0, false }
+#define T_BOOL(n)             { n, "boolean", 0, 0, 0, nullptr, 0, true }
+#define T_OPT_BOOL(n)         { n, "boolean", 0, 0, 0, nullptr, 0, false }
+#define T_STR(n, len)         { n, "string", 0, 0, len, nullptr, 0, true }
+#define T_OPT_STR(n, len)     { n, "string", 0, 0, len, nullptr, 0, false }
+#define T_ENUM(n, vals)       { n, "string", 0, 0, 0, vals, (int)(sizeof(vals) / sizeof(vals[0])), true }
+
+static const char* const ENUM_STOPWATCH[] = { "start", "stop", "lap", "reset" };
+static const char* const ENUM_ROUTINE[]   = { "water", "morning", "night", "nudge" };
+static const char* const ENUM_SUGGEST[]   = { "umbrella", "hot_advice", "dark_lamp",
+                                              "late_lamp", "weather_change", "all" };
+
+static const ToolArg ARG_GPIO_WRITE[]       = { T_INT("pin", 0, 48), T_BOOL("state") };
+static const ToolArg ARG_GPIO_PULSE[]       = { T_INT("pin", 0, 48), T_INT("count", 1, 100), T_INT("interval_ms", 1, 60000) };
+static const ToolArg ARG_GPIO_BLINK_START[] = { T_INT("pin", 0, 48), T_INT("interval_ms", 1, 60000) };
+static const ToolArg ARG_GPIO_PIN[]         = { T_INT("pin", 0, 48) };
+static const ToolArg ARG_GPIO_PWM[]         = { T_INT("pin", 0, 48), T_INT("duty", 0, 255) };
+static const ToolArg ARG_GPIO_TONE[]        = { T_INT("pin", 0, 48), T_INT("frequency_hz", 1, 20000), T_INT("duration_ms", 1, 60000) };
+static const ToolArg ARG_RGB_SEQ_START[]    = { T_INT("pin", 48, 48), T_STR("sequence", 128) };
+static const ToolArg ARG_RGB_COLOR[]        = { T_INT("pin", 48, 48), T_INT("red", 0, 255),
+                                                T_INT("green", 0, 255), T_INT("blue", 0, 255) };
+static const ToolArg ARG_SERVO_WRITE[]      = { T_INT("pin", 0, 48), T_INT("angle", 0, 180) };
+static const ToolArg ARG_SERVO_US[]         = { T_INT("pin", 0, 48), T_INT("microseconds", 400, 2600) };
+static const ToolArg ARG_REMOTE_SET[]       = { T_STR("name", 15), T_BOOL("state") };
+static const ToolArg ARG_REMINDER_SET[]     = { T_STR("when", 24), T_STR("text", 100) };
+static const ToolArg ARG_REMINDER_CANCEL[]  = { T_STR("target", 80) };
+static const ToolArg ARG_ROUTINE_SET[]      = { T_ENUM("name", ENUM_ROUTINE), T_BOOL("enabled") };
+static const ToolArg ARG_WAKE[]             = { T_INT("hour", 3, 12), T_INT("minute", 0, 59) };
+static const ToolArg ARG_SUGGEST_SET[]      = { T_ENUM("name", ENUM_SUGGEST), T_BOOL("enabled") };
+static const ToolArg ARG_ALARM_SET[]        = { T_INT("hour", 0, 23), T_INT("minute", 0, 59),
+                                                T_OPT_BOOL("daily"), T_OPT_STR("name", 23) };
+static const ToolArg ARG_ALARM_CANCEL[]     = { T_STR("target", 24) };
+static const ToolArg ARG_TIMER_SET[]        = { T_STR("duration", 20), T_OPT_STR("name", 23) };
+static const ToolArg ARG_TIMER_CANCEL[]     = { T_STR("target", 24) };
+static const ToolArg ARG_STOPWATCH[]        = { T_ENUM("command", ENUM_STOPWATCH) };
+static const ToolArg ARG_REMEMBER[]         = { T_STR("fact", 120) };
+static const ToolArg ARG_FORGET[]           = { T_STR("keyword", 80) };
+
+#define ACTION_TOOL(name, desc, args) { name, desc, args, (int)(sizeof(args) / sizeof(args[0])) }
+#define ACTION_TOOL_0(name, desc)     { name, desc, nullptr, 0 }
+
+struct ActionToolSpec {
+  const char* name;
+  const char* description;
+  const ToolArg* args;
+  int argCount;
+};
+static const ActionToolSpec ACTION_TOOLS[] = {
+  ACTION_TOOL("gpio_write", "Set a GPIO pin high (state=true) or low (state=false).", ARG_GPIO_WRITE),
+  ACTION_TOOL("gpio_pulse", "Pulse a GPIO pin count times at interval_ms.", ARG_GPIO_PULSE),
+  ACTION_TOOL("gpio_blink_start", "Start blinking a GPIO pin every interval_ms.", ARG_GPIO_BLINK_START),
+  ACTION_TOOL("gpio_blink_stop", "Stop blinking a GPIO pin.", ARG_GPIO_PIN),
+  ACTION_TOOL("gpio_pwm", "Set PWM duty (0-255) on a GPIO pin.", ARG_GPIO_PWM),
+  ACTION_TOOL("gpio_tone", "Play a tone on a GPIO pin.", ARG_GPIO_TONE),
+  ACTION_TOOL("gpio_read", "Read a digital GPIO pin.", ARG_GPIO_PIN),
+  ACTION_TOOL("gpio_analog_read", "Read an analog GPIO pin.", ARG_GPIO_PIN),
+  ACTION_TOOL("rgb_sequence_start", "Start an RGB LED color sequence on pin 48.", ARG_RGB_SEQ_START),
+  ACTION_TOOL_0("rgb_sequence_stop", "Stop the RGB LED sequence on pin 48."),
+  ACTION_TOOL("rgb_set_color", "Set the RGB LED on pin 48 to red, green, blue values.", ARG_RGB_COLOR),
+  ACTION_TOOL("servo_attach", "Attach a servo on a pin.", ARG_GPIO_PIN),
+  ACTION_TOOL("servo_write", "Move an attached servo to angle (0-180 degrees).", ARG_SERVO_WRITE),
+  ACTION_TOOL("servo_write_microseconds", "Move an attached servo using pulse width in microseconds.", ARG_SERVO_US),
+  ACTION_TOOL("servo_detach", "Detach a servo on a pin.", ARG_GPIO_PIN),
+  ACTION_TOOL("remote_set", "Switch a registered remote device (exact name) on (state=true) or off (state=false).", ARG_REMOTE_SET),
+  ACTION_TOOL_0("all_off", "Turn every remote device and local light off."),
+  ACTION_TOOL("reminder_set", "Set a reminder at when (HH:MM or duration) with text.", ARG_REMINDER_SET),
+  ACTION_TOOL("reminder_cancel", "Cancel a reminder matching target.", ARG_REMINDER_CANCEL),
+  ACTION_TOOL("routine_set", "Enable or disable a named routine.", ARG_ROUTINE_SET),
+  ACTION_TOOL("wake_time_set", "Set the wake up time.", ARG_WAKE),
+  ACTION_TOOL("suggestion_set", "Enable or disable a suggestion category.", ARG_SUGGEST_SET),
+  ACTION_TOOL("alarm_set", "Set an alarm at hour and minute, optionally daily and named.", ARG_ALARM_SET),
+  ACTION_TOOL("alarm_cancel", "Cancel an alarm by target time or all.", ARG_ALARM_CANCEL),
+  ACTION_TOOL("timer_set", "Start a timer with duration (e.g. 5m, 30s), optionally named.", ARG_TIMER_SET),
+  ACTION_TOOL("timer_cancel", "Cancel a timer by one-based number or all.", ARG_TIMER_CANCEL),
+  ACTION_TOOL("stopwatch", "Control the stopwatch.", ARG_STOPWATCH),
+  ACTION_TOOL("remember", "Save a long-term fact about the user.", ARG_REMEMBER),
+  ACTION_TOOL("forget", "Forget saved facts matching keyword.", ARG_FORGET),
+  ACTION_TOOL_0("forget_all", "Forget all saved long-term facts."),
+};
+static const int ACTION_TOOL_COUNT = sizeof(ACTION_TOOLS) / sizeof(ACTION_TOOLS[0]);
+
 static bool addRubyActionTool(JsonDocument& req) {
-  static const char actionToolJson[] =
-    "{\"type\":\"function\",\"function\":{\"name\":\"ruby_action\","
-    "\"description\":\"Perform one validated Ruby device, reminder, memory, or time-tool action.\","
-    "\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,"
-    "\"properties\":{"
-    "\"action\":{\"type\":\"string\",\"enum\":["
-    "\"gpio_write\",\"gpio_pulse\",\"gpio_blink_start\",\"gpio_blink_stop\",\"gpio_pwm\","
-    "\"gpio_tone\",\"gpio_read\",\"gpio_analog_read\",\"rgb_sequence_start\",\"rgb_sequence_stop\","
-    "\"rgb_set_color\",\"servo_attach\",\"servo_write\",\"servo_write_microseconds\",\"servo_detach\","
-    "\"remote_set\",\"all_off\",\"reminder_set\",\"reminder_cancel\",\"routine_set\",\"wake_time_set\","
-    "\"suggestion_set\",\"alarm_set\",\"alarm_cancel\",\"timer_set\",\"timer_cancel\",\"stopwatch\","
-    "\"remember\",\"forget\",\"forget_all\"]},"
-    "\"pin\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":48},"
-    "\"state\":{\"type\":\"boolean\"},"
-    "\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},"
-    "\"interval_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60000},"
-    "\"duty\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
-    "\"frequency_hz\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20000},"
-    "\"duration_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60000},"
-    "\"red\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
-    "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
-    "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
-    "\"sequence\":{\"type\":\"string\",\"maxLength\":128},"
-    "\"name\":{\"type\":\"string\",\"maxLength\":24},"
-    "\"angle\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":180},"
-    "\"microseconds\":{\"type\":\"integer\",\"minimum\":400,\"maximum\":2600},"
-    "\"when\":{\"type\":\"string\",\"maxLength\":24},"
-    "\"text\":{\"type\":\"string\",\"maxLength\":100},"
-    "\"hour\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":23},"
-    "\"minute\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":59},"
-    "\"daily\":{\"type\":\"boolean\"},"
-    "\"duration\":{\"type\":\"string\",\"maxLength\":20},"
-    "\"target\":{\"type\":\"string\",\"maxLength\":24},"
-    "\"enabled\":{\"type\":\"boolean\"},"
-    "\"command\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"lap\",\"reset\"]},"
-    "\"fact\":{\"type\":\"string\",\"maxLength\":120},"
-    "\"keyword\":{\"type\":\"string\",\"maxLength\":80}"
-    "},\"required\":[\"action\"]}}}";
-  JsonDocument doc;
-  if (deserializeJson(doc, actionToolJson)) return false;
   JsonArray tools = req["tools"].to<JsonArray>();
-  tools.add(doc.as<JsonVariantConst>());
+  for (int i = 0; i < ACTION_TOOL_COUNT; i++) {
+    const ActionToolSpec& spec = ACTION_TOOLS[i];
+    JsonObject tool = tools.add<JsonObject>();
+    tool["type"] = "function";
+    JsonObject fn = tool["function"].to<JsonObject>();
+    fn["name"] = spec.name;
+    fn["description"] = spec.description;
+    JsonObject params = fn["parameters"].to<JsonObject>();
+    params["type"] = "object";
+    params["additionalProperties"] = false;
+    JsonObject props = params["properties"].to<JsonObject>();
+    JsonArray required = params["required"].to<JsonArray>();
+    for (int j = 0; j < spec.argCount; j++) {
+      const ToolArg& a = spec.args[j];
+      JsonObject p = props[a.name].to<JsonObject>();
+      p["type"] = a.type;
+      if (a.type == "integer") {
+        p["minimum"] = a.minVal;
+        p["maximum"] = a.maxVal;
+      } else if (a.type == "string") {
+        if (a.maxLen) p["maxLength"] = a.maxLen;
+        if (a.enumValues) {
+          JsonArray en = p["enum"].to<JsonArray>();
+          for (int k = 0; k < a.enumCount; k++) en.add(a.enumValues[k]);
+        }
+      }
+      if (a.required) required.add(a.name);
+    }
+  }
   req["tool_choice"] = "auto";
-  return true;
+  return tools.size() == ACTION_TOOL_COUNT;
 }
 
 static String llmCompleteInternal(LlmRole role, JsonDocument& req, int maxCompletionTokens,
@@ -240,6 +324,8 @@ static String llmCompleteInternal(LlmRole role, JsonDocument& req, int maxComple
 
   for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     applyConfig(role, req, maxCompletionTokens, temperature);
+    Serial.printf("[llm:%s] model=%s tools=%d\n", roleName(role),
+                  String(req["model"] | "").c_str(), toolCallsJson ? 1 : 0);
     String reqBody;
     serializeJson(req, reqBody);
 
@@ -269,7 +355,8 @@ static String llmCompleteInternal(LlmRole role, JsonDocument& req, int maxComple
       if (!deserializeJson(doc, response)) {
         String reply = doc["choices"][0]["message"]["content"] | "";
         JsonArrayConst calls = doc["choices"][0]["message"]["tool_calls"].as<JsonArrayConst>();
-        if (toolCallsJson && !calls.isNull() && calls.size()) {
+        bool hasCalls = !calls.isNull() && calls.size() > 0;
+        if (toolCallsJson && hasCalls) {
           JsonDocument normalized;
           JsonArray out = normalized.to<JsonArray>();
           for (JsonObjectConst call : calls) {
@@ -290,12 +377,36 @@ static String llmCompleteInternal(LlmRole role, JsonDocument& req, int maxComple
           toolCallsJson->clear();
           serializeJson(out, *toolCallsJson);
         }
-        if (toolCallsJson &&
-            String(doc["choices"][0]["finish_reason"] | "") == "tool_calls" &&
-            (calls.isNull() || calls.size() == 0)) {
+        String finishReason = doc["choices"][0]["finish_reason"] | "";
+        if (toolCallsJson && finishReason == "tool_calls" && !hasCalls) {
           *toolCallsJson = "[{}]";
         }
         reply.trim();
+        if (reply.length() == 0 && !hasCalls) {
+          // Seen in the wild: HTTP 200 but no usable content/tool call. Treat as a
+          // failure so callers can retry/fallback instead of speaking a generic limit message.
+          String snippet = response;
+          snippet.replace("\n", " ");
+          if (snippet.length() > 220) snippet = snippet.substring(0, 220) + "...";
+          Serial.printf("[llm:%s] empty 200 (model=%s finish=%s) body=%s\n",
+                        roleName(role), String(req["model"] | "").c_str(),
+                        finishReason.c_str(), snippet.c_str());
+          RoleState& s = roleState[(int)role];
+          const RoleConfig& cfg = ROLE_CONFIG[(int)role];
+          if (!s.backupModel) {
+            s.backupModel = true;
+            s.backupModelUntil = millis() + HOLD_MINUTE_MS;
+            Serial.printf("[llm:%s] empty response, switching to %s\n", roleName(role), cfg.backupModel);
+            continue;
+          }
+          if (cfg.allowGemini && hasGeminiKey() && !s.gemini) {
+            s.gemini = true;
+            s.geminiUntil = millis() + HOLD_MINUTE_MS;
+            Serial.printf("[llm:%s] empty response, overflowing to %s\n", roleName(role), GEMINI_MODEL_CHAT);
+            continue;
+          }
+          return "";
+        }
         return reply;
       }
       Serial.printf("[llm:%s] JSON parse failed: %s\n", roleName(role), response.c_str());

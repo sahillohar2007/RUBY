@@ -165,7 +165,7 @@ String agentSanitizeReply(String reply) {
   while (i < (int)reply.length()) {
     int s = reply.indexOf("<<", i);
     int e = s < 0 ? -1 : reply.indexOf(">>", s + 2);
-    if (e < 0) break;
+    if (e < 0) { out += reply.substring(i); break; }
     out += reply.substring(i, s);
     i = e + 2;
   }
@@ -178,8 +178,8 @@ String agentSanitizeReply(String reply) {
 // ----------------------------------------------------------------------------
 static String plannerPrompt() {
   return String("You are Ruby's action planner. Convert the user's high-level goal into at most 12 "
-    "ruby_action function calls that Ruby can execute autonomously. Use only actions and typed arguments "
-    "from the function schema. Do not output markup or invent actions. Only call actions the user's goal asks for.\n" +
+    "function calls that Ruby can execute autonomously. Use only the provided action functions and typed "
+    "arguments. Do not output markup or invent actions. Only call actions the user's goal asks for.\n" +
     getTimePromptText() + getLongTermMemoryPromptText() +
     agentActionPromptText() + getReservedPinsPromptText() + rgbGetStatusText() +
     remotePromptText() + scenesPromptText() + proactivePromptText() +
@@ -282,9 +282,9 @@ static String reviewFailedStep(const String& tag, const String& report) {
   JsonObject sys = messages.add<JsonObject>();
   sys["role"] = "system";
   sys["content"] =
-    "You are Ruby's action reviewer. A planned step failed. Call ruby_action once with a corrected "
-    "action from the schema, or reply exactly GIVE_UP with no tool call. Never invent actions or "
-    "repeat the failed action unchanged.\n" +
+    "You are Ruby's action reviewer. A planned step failed. Call the appropriate action function once "
+    "with a corrected action from the schema, or reply exactly GIVE_UP with no tool call. Never invent "
+    "actions or repeat the failed action unchanged.\n" +
     agentActionPromptText() + getReservedPinsPromptText() + rgbGetStatusText() +
     remotePromptText() + scenesPromptText() + proactivePromptText();
   JsonObject user = messages.add<JsonObject>();

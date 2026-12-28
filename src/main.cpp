@@ -634,6 +634,7 @@ static void maybeRefreshWeather();
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("Ruby firmware build: %s %s\n", __DATE__, __TIME__);
   ltmLoad();          // also mounts LittleFS
   proactiveBegin();
   timeToolsBegin();
@@ -1293,13 +1294,14 @@ String askGroq(const String& userText, const String& searchContext, bool forceDe
   String deviceBlock;
   if (deviceMode) {
     deviceBlock =
-      "When (and only when) the user actually asks for a hardware action, use the ruby_action function. "
+      "When (and only when) the user actually asks for a hardware action, call the matching action function. "
         "Available hardware pins:\n" + getReservedPinsPromptText() + rgbGetStatusText() +
       remotePromptText() + scenesPromptText() +
       "If the user asks about current hardware state (e.g. \"what color is it\", \"is the LED on\"), "
-        "answer directly from the state info above — do not call a tool for a pure state question.\n"
-        "Call ruby_action once for each requested action, then give "
-      "a short natural spoken confirmation that mentions everything you did. Only act when the user "
+        "answer directly from the state info above; do not call a tool for a pure state question.\n"
+        "Call the appropriate function once for each requested action, then give "
+      "a short natural spoken confirmation that mentions everything you did. Never claim you performed "
+      "an action without calling its function first. Only act when the user "
       "actually asked for it, and never invent actions the user didn't request.\n";
   } else {
       deviceBlock = "Answer directly in plain conversational text; do not call hardware actions unless the user's "
@@ -1347,13 +1349,23 @@ String askGroq(const String& userText, const String& searchContext, bool forceDe
 
   LlmRole role = deviceMode ? LlmRole::Planner : LlmRole::Converser;
   Serial.println("Asking Groq...");
-  String toolCallsJson;
-  String reply = llmCompleteWithActions(role, req, deviceMode ? 220 : 160, toolCallsJson, 0.7f);
+  String toolCallsJson = "[]";
+  String reply;
+  if (deviceMode) {
+    reply = llmCompleteWithActions(role, req, 220, toolCallsJson, 0.7f);
+  } else {
+    // Plain chat: don't send the action tool schema. This avoids empty 200
+    // "tool-choice" style responses. gpt-oss spends tokens on reasoning first,
+    // so 160 completion tokens can run out before any answer text is produced.
+    reply = llmComplete(role, req, 320, 0.7f);
+  }
   String decoded[AGENT_MAX_STEPS];
   int decodedCount = 0;
   String decodeError;
   actionValid = agentDecodeToolCalls(toolCallsJson, decoded, AGENT_MAX_STEPS, decodedCount,
                                      decodeError, deviceMode);
+  Serial.printf("[actions] deviceMode=%d calls=%d valid=%d raw=%s\n",
+                deviceMode ? 1 : 0, decodedCount, actionValid ? 1 : 0, toolCallsJson.c_str());
   if (!actionValid) {
     Serial.println("[actions] rejected tool call batch: " + decodeError);
   } else {
@@ -1905,7 +1917,11 @@ String askRuby(const String& userText) {
     memTurns[memCount - 1].assistant = reply;   // the first draft claimed success, so correct what she remembers
 
   reply.trim();
-  if (reply.length() == 0) reply = "Sorry, I hit a limit. Please ask again in a moment.";
+  if (reply.length() == 0) {
+    Serial.printf("[askRuby] empty reply after LLM (device=%d search=%d forced=%d)\n",
+                  needDevice ? 1 : 0, searchContext.length() ? 1 : 0, forcedReply.length() ? 1 : 0);
+    reply = "Sorry, I couldn't get an answer just now. Please try again.";
+  }
   return reply;
 }
 

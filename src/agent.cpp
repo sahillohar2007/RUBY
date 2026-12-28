@@ -295,12 +295,43 @@ bool agentDecodeToolCalls(const String& toolCallsJson, String* outActions, int m
     return false;
   }
   for (JsonObjectConst call : array) {
-    if (String(call["name"] | "") != "ruby_action" || !call["arguments"].is<JsonObjectConst>()) {
-      error = "unsupported or malformed tool call";
-      return false;
+    String toolName = call["name"] | "";
+    JsonVariantConst rawArgs = call["arguments"];
+    JsonDocument argDoc;
+    JsonObjectConst args;
+    if (toolName == "ruby_action") {
+      // Legacy wrapper format: action name is inside arguments.
+      if (!rawArgs.is<JsonObjectConst>()) {
+        error = "unsupported or malformed tool call";
+        return false;
+      }
+      args = rawArgs.as<JsonObjectConst>();
+    } else {
+      // Per-action function: the function name is the action. "action" in
+      // arguments is ignored so model text cannot override the validated name.
+      JsonObject obj = argDoc.to<JsonObject>();
+      obj["action"] = toolName.c_str();
+      JsonObjectConst supplied;
+      if (rawArgs.is<JsonObjectConst>()) {
+        supplied = rawArgs.as<JsonObjectConst>();
+      } else if (rawArgs.is<const char*>()) {
+        JsonDocument parsed;
+        if (deserializeJson(parsed, rawArgs.as<const char*>()) || !parsed.is<JsonObjectConst>()) {
+          error = "malformed function arguments";
+          return false;
+        }
+        supplied = parsed.as<JsonObjectConst>();
+      } else {
+        error = "malformed function arguments";
+        return false;
+      }
+      for (JsonPairConst p : supplied) {
+        if (String(p.key().c_str()) != "action") obj[p.key()] = p.value();
+      }
+      args = obj;
     }
     String tag;
-    if (!makeActionTag(call["arguments"].as<JsonObjectConst>(), tag)) {
+    if (!makeActionTag(args, tag)) {
       error = "action arguments failed validation";
       return false;
     }
@@ -318,7 +349,7 @@ bool agentDecodeToolCalls(const String& toolCallsJson, String* outActions, int m
 
 String agentActionPromptText() {
   return
-    "Use the ruby_action function for every requested action; never write action markup in message text. "
+    "Use the matching action function for every requested action; never write action markup in message text. "
     "Each function call performs exactly one action. Available actions: gpio_write (pin,state), "
     "gpio_pulse (pin,count,interval_ms), gpio_blink_start (pin,interval_ms), gpio_blink_stop (pin), "
     "gpio_pwm (pin,duty), gpio_tone (pin,frequency_hz,duration_ms), gpio_read (pin), gpio_analog_read (pin), "
